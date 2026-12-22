@@ -1,0 +1,31 @@
+# Runs every test of tigr_f2fs from a clean checkout.
+# Usage: powershell -NoProfile -ExecutionPolicy Bypass -File tests\run_tests.ps1 [-Daomai PATH] [-Modules DIR]
+# The test needs tigr_fs and tigr_win32 (native build). -Modules points at a folder that already has
+# tigr_fs and tigr_win32 sources; without it they are installed into a scratch project.
+param([string]$Daomai = 'daomai', [string]$Modules = '')
+$root = Split-Path $PSScriptRoot -Parent
+$out = Join-Path $root ('work\run-' + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Force $out | Out-Null
+$failed = 0
+Push-Location $out
+try {
+    if ($Modules -eq '') {
+        & $Daomai install tigr_fs-0.2.2
+        & $Daomai install tigr_win32-0.2.2
+        if ($LASTEXITCODE -ne 0) { Write-Host 'FAILED installing dependencies'; $failed++ }
+        $Modules = Join-Path $out 'modules'
+    }
+    if ($failed -eq 0) {
+        $exe = Join-Path $out 'test_f2fs.exe'
+        & $Daomai build (Join-Path $PSScriptRoot 'test_f2fs.tg') --path $root --path (Join-Path $Modules 'tigr_fs') --path (Join-Path $Modules 'tigr_win32') --path (Join-Path $Modules 'tigr_posix') --target=windows -o $exe
+        if ($LASTEXITCODE -ne 0) { Write-Host 'FAILED test_f2fs (build)'; $failed++ }
+        else {
+            & $exe
+            if ($LASTEXITCODE -ne 0) { Write-Host "FAILED test_f2fs (exit $LASTEXITCODE)"; $failed++ }
+        }
+    }
+} finally { Pop-Location }
+Remove-Item -Recurse -Force $out
+if ($failed -gt 0) { Write-Host "FAILED: $failed step(s)"; exit 1 }
+Write-Host 'ALL TEST FILES PASSED'
+exit 0

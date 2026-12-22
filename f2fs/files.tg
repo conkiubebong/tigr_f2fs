@@ -1,0 +1,83 @@
+"""Extract an F2FS image into a folder, with a manifest.
+
+Layout of the folder: `f2fs.txt` (the manifest) and `rootfs` with the files and
+directories. The manifest starts with `magic=f2fs`, `volume=...`, `uuid=...`
+and has one tab separated line per item:
+kind, mode, uid, gid, mtime, size, ino, nlink, rdevmajor, rdevminor, name,
+link target, selinux label, capabilities (hex of security.capability).
+The root directory is the line named ".". Symlinks, devices, fifos and sockets
+live only in the manifest (they cannot be created as files on Windows).
+File contents are streamed in pieces, so large files do not fill memory.
+Names that would leave the folder or break the manifest are refused.
+Windows build: uses `tigrfs_windows`.
+"""
+
+import tigrfs_windows as fs
+from f2fs import F2fsImage, F2fsInode, F2fsEntry, f2fs_open, f2fs_walk, f2fs_inode, f2fs_read_data
+
+PIECE: int = 1048576
+
+
+def _safe(name: str) -> None:
+    """Refuse names that would leave the target folder or break the manifest."""
+    if len(name) == 0 or name[0] == "/" or name[0] == "\\" or name.find(":") >= 0 or name.find("\t") >= 0 or name.find("\n") >= 0 or name.find("\r") >= 0:
+        raise ValueError("f2fs: unsafe entry name '" + name + "'")
+    for part in name.replace("\\", "/").split("/"):
+        if part == ".." or part == "." or part == "":
+            raise ValueError("f2fs: unsafe entry name '" + name + "'")
+
+
+def _disk(root: str, name: str) -> str:
+    return fs.path_join(root, name.replace("/", "\\"))
+
+
+def f2fs_manifest_line(e: F2fsEntry) -> str:
+    """The manifest line of one entry."""
+    nm: str = e.path
+    if nm == "":
+        nm = "."
+    kind: str = e.kind
+    if e.encrypted:
+        kind = "encrypted"
+    elif e.compressed and e.kind == "file":
+        kind = "compressed"
+    return kind + "\t" + str(e.mode) + "\t" + str(e.uid) + "\t" + str(e.gid) + "\t" + str(e.mtime) + "\t" + str(e.size) + "\t" + str(e.ino) + "\t" + str(e.nlink) + "\t" + str(e.rdevmajor) + "\t" + str(e.rdevminor) + "\t" + nm + "\t" + e.target + "\t" + e.selinux + "\t" + e.caps + "\n"
+
+
+def f2fs_extract_image(img: F2fsImage, outdir: str) -> int:
+    """Extract an opened image into `outdir`. Returns the number of entries
+    (the root included). Raises ValueError for corrupt data, an unsafe name or
+    a compressed file."""
+    root: str = fs.path_join(outdir, "rootfs")
+    fs.create_dir_all(root)
+    items: list[F2fsEntry] = f2fs_walk(img)
+    manifest: str = "magic=f2fs\nvolume=" + img.volume_name + "\nuuid=" + img.uuid + "\n"
+    for e in items:
+        if e.path != "":
+            _safe(e.path)
+    for e in items:
+        if e.path != "" and not e.encrypted and not e.compressed:
+            path: str = _disk(root, e.path)
+            if e.kind == "dir":
+                fs.create_dir_all(path)
+            elif e.kind == "file":
+                fs.create_dir_all(fs.path_dir(path))
+                v: F2fsInode = f2fs_inode(img, e.ino)
+                fs.write_file(path, [])
+                pos: int = 0
+                while pos < v.size:
+                    piece: list[int] = f2fs_read_data(img, v, pos, PIECE)
+                    if len(piece) == 0:
+                        break
+                    fs.write_range(path, pos, piece)
+                    pos += len(piece)
+        manifest += f2fs_manifest_line(e)
+    fs.write_text(fs.path_join(outdir, "f2fs.txt"), manifest)
+    return len(items)
+
+
+def f2fs_file_extract(src: str, outdir: str, offset: int = 0) -> int:
+    """Extract the F2FS image file `src` (a raw image; unpack a sparse image
+    first with tigr_sparse_img) into folder `outdir`. Returns the entry count."""
+    img: F2fsImage = f2fs_open(src, offset)
+    return f2fs_extract_image(img, outdir)

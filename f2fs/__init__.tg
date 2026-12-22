@@ -1,1 +1,1050 @@
-# f2fs: public re-exports for tigr_f2fs
+"""F2FS (Flash-Friendly File System) image reader.
+
+Reads an F2FS image straight from a file, one 4096 byte block at a time, so an
+image of many gigabytes is never loaded into memory. The reader follows the
+on-disk format: superblock (two copies), checkpoint (two packs, the newest
+valid one wins), the NAT (node address table, with the NAT journal of the
+checkpoint), node blocks (inode, direct, indirect and double indirect nodes),
+inline data, inline dentries, dentry blocks and extended attributes.
+
+Read only. Not supported: writing, encrypted contents, compressed files,
+multi device images (only the first device is read), the casefold hash.
+
+Windows build: uses `tigrfs_windows`. `f2fs.files` extracts a folder.
+"""
+
+import tigrfs_windows as fs
+
+F2FS_MAGIC: int = 0xF2F52010
+F2FS_SUPER_OFFSET: int = 1024
+F2FS_BLKSIZE: int = 4096
+F2FS_CP_SEED: int = 0xF2F52010
+XATTR_MAGIC: int = 0xF2F52011
+
+FEATURE_ENCRYPT: int = 0x1
+FEATURE_EXTRA_ATTR: int = 0x8
+FEATURE_FLEXIBLE_INLINE_XATTR: int = 0x40
+FEATURE_SB_CHKSUM: int = 0x800
+FEATURE_CASEFOLD: int = 0x1000
+FEATURE_COMPRESSION: int = 0x2000
+
+CP_COMPACT_SUM_FLAG: int = 0x4
+CP_LARGE_NAT_BITMAP_FLAG: int = 0x400
+
+INLINE_XATTR: int = 0x01
+INLINE_DATA: int = 0x02
+INLINE_DENTRY: int = 0x04
+EXTRA_ATTR: int = 0x20
+
+NULL_ADDR: int = 0
+NEW_ADDR: int = 0xFFFFFFFF
+COMPRESS_ADDR: int = 0xFFFFFFFE
+
+S_IFMT: int = 0xF000
+S_IFDIR: int = 0x4000
+S_IFREG: int = 0x8000
+S_IFLNK: int = 0xA000
+S_IFCHR: int = 0x2000
+S_IFBLK: int = 0x6000
+S_IFIFO: int = 0x1000
+S_IFSOCK: int = 0xC000
+
+DEF_ADDRS_PER_INODE: int = 923
+ADDRS_PER_BLOCK: int = 1018
+NIDS_PER_BLOCK: int = 1018
+DEF_INLINE_XATTR_ADDRS: int = 50
+NAT_ENTRY_PER_BLOCK: int = 455
+NODE_FOOTER_OFF: int = 4072
+NR_DENTRY_IN_BLOCK: int = 214
+SLOT_LEN: int = 8
+DIR_ENTRY_SIZE: int = 11
+META_CACHE_MAX: int = 512
+MAX_DEPTH: int = 128
+
+
+def le16(d: list[int], o: int) -> int:
+    return d[o] | (d[o + 1] << 8)
+
+
+def le32(d: list[int], o: int) -> int:
+    return d[o] | (d[o + 1] << 8) | (d[o + 2] << 16) | (d[o + 3] << 24)
+
+
+def le64(d: list[int], o: int) -> int:
+    return le32(d, o) | (le32(d, o + 4) << 32)
+
+
+def f2fs_crc32(d: list[int], start: int, n: int, seed: int = 0xF2F52010) -> int:
+    """The checksum F2FS stores: CRC-32 (reflected polynomial 0xEDB88320) with
+    the given seed and no final inversion."""
+    crc: int = seed & 0xFFFFFFFF
+    i: int = start
+    end: int = start + n
+    while i < end:
+        crc = crc ^ d[i]
+        k: int = 0
+        while k < 8:
+            if (crc & 1) != 0:
+                crc = (crc >> 1) ^ 0xEDB88320
+            else:
+                crc = crc >> 1
+            k += 1
+        i += 1
+    return crc
+
+
+def _hex(d: list[int], start: int, n: int) -> str:
+    digits: str = "0123456789abcdef"
+    s: str = ""
+    i: int = start
+    while i < start + n:
+        s += digits[(d[i] >> 4) & 15] + digits[d[i] & 15]
+        i += 1
+    return s
+
+
+def f2fs_hex(d: list[int]) -> str:
+    """Lower case hex of a byte list."""
+    return _hex(d, 0, len(d))
+
+
+def f2fs_text(d: list[int], start: int, n: int) -> str:
+    """Decode `n` bytes as strict UTF-8. Returns "" for a bad sequence; use
+    `f2fs_name` when a fallback name is needed."""
+    out: str = ""
+    i: int = start
+    end: int = start + n
+    while i < end:
+        c: int = d[i]
+        if c < 0x80:
+            out += chr(c)
+            i += 1
+            continue
+        need: int = 0
+        cp: int = 0
+        if c >= 0xC2 and c <= 0xDF:
+            need = 1
+            cp = c & 0x1F
+        elif c >= 0xE0 and c <= 0xEF:
+            need = 2
+            cp = c & 0x0F
+        elif c >= 0xF0 and c <= 0xF4:
+            need = 3
+            cp = c & 0x07
+        else:
+            return ""
+        if i + need >= end:
+            return ""
+        j: int = 1
+        while j <= need:
+            cc: int = d[i + j]
+            if (cc & 0xC0) != 0x80:
+                return ""
+            cp = (cp << 6) | (cc & 0x3F)
+            j += 1
+        out += chr(cp)
+        i += need + 1
+    return out
+
+
+def f2fs_name(d: list[int], start: int, n: int) -> str:
+    """A file name: UTF-8 when valid, else `bytes-` plus the hex of the bytes."""
+    s: str = f2fs_text(d, start, n)
+    if len(s) == 0 and n > 0:
+        return "bytes-" + _hex(d, start, n)
+    return s
+
+
+class F2fsImage:
+    """An opened image. Fields are read only; build it with `f2fs_open` or
+    `f2fs_open_bytes`."""
+    path: str
+    mem: list[int]
+    in_mem: bool
+    base: int
+    size: int
+    sb_index: int
+    feature: int
+    major_ver: int
+    minor_ver: int
+    log_blocks_per_seg: int
+    blocks_per_seg: int
+    segs_per_sec: int
+    secs_per_zone: int
+    block_count: int
+    segment_count: int
+    cp_blkaddr: int
+    sit_blkaddr: int
+    nat_blkaddr: int
+    ssa_blkaddr: int
+    main_blkaddr: int
+    root_ino: int
+    node_ino: int
+    meta_ino: int
+    cp_payload: int
+    volume_name: str
+    uuid: str
+    cp_pack: int
+    cp_ver: int
+    cp_flags: int
+    valid_inode_count: int
+    valid_node_count: int
+    nat_bitmap: list[int]
+    nat_journal_nid: list[int]
+    nat_journal_ino: list[int]
+    nat_journal_addr: list[int]
+    cache: dict[int, list[int]]
+    nat_cache: dict[int, list[int]]
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.mem = []
+        self.in_mem = False
+        self.base = 0
+        self.size = 0
+        self.sb_index = 0
+        self.feature = 0
+        self.major_ver = 0
+        self.minor_ver = 0
+        self.log_blocks_per_seg = 9
+        self.blocks_per_seg = 512
+        self.segs_per_sec = 1
+        self.secs_per_zone = 1
+        self.block_count = 0
+        self.segment_count = 0
+        self.cp_blkaddr = 0
+        self.sit_blkaddr = 0
+        self.nat_blkaddr = 0
+        self.ssa_blkaddr = 0
+        self.main_blkaddr = 0
+        self.root_ino = 3
+        self.node_ino = 1
+        self.meta_ino = 2
+        self.cp_payload = 0
+        self.volume_name = ""
+        self.uuid = ""
+        self.cp_pack = 0
+        self.cp_ver = 0
+        self.cp_flags = 0
+        self.valid_inode_count = 0
+        self.valid_node_count = 0
+        self.nat_bitmap = []
+        self.nat_journal_nid = []
+        self.nat_journal_ino = []
+        self.nat_journal_addr = []
+        self.cache = {}
+        self.nat_cache = {}
+
+
+class F2fsInode:
+    """The fields of an inode node block plus where its addresses live."""
+    ino: int
+    mode: int
+    advise: int
+    inline: int
+    uid: int
+    gid: int
+    links: int
+    size: int
+    blocks: int
+    atime: int
+    ctime: int
+    mtime: int
+    flags: int
+    pino: int
+    xattr_nid: int
+    name: str
+    extra_isize: int
+    inline_xattr_words: int
+    addr_off: int
+    addrs_n: int
+    crtime: int
+    compress_algorithm: int
+    nids: list[int]
+    raw: list[int]
+
+    def __init__(self) -> None:
+        self.ino = 0
+        self.mode = 0
+        self.advise = 0
+        self.inline = 0
+        self.uid = 0
+        self.gid = 0
+        self.links = 0
+        self.size = 0
+        self.blocks = 0
+        self.atime = 0
+        self.ctime = 0
+        self.mtime = 0
+        self.flags = 0
+        self.pino = 0
+        self.xattr_nid = 0
+        self.name = ""
+        self.extra_isize = 0
+        self.inline_xattr_words = 0
+        self.addr_off = 360
+        self.addrs_n = DEF_ADDRS_PER_INODE
+        self.crtime = 0
+        self.compress_algorithm = 0
+        self.nids = []
+        self.raw = []
+
+
+class F2fsDirEntry:
+    """One directory entry as stored: hash code, inode number, file type
+    (1 file, 2 dir, 3 chr, 4 blk, 5 fifo, 6 sock, 7 symlink) and raw name bytes."""
+    hash_code: int
+    ino: int
+    file_type: int
+    name: str
+    raw_name: list[int]
+
+    def __init__(self) -> None:
+        self.hash_code = 0
+        self.ino = 0
+        self.file_type = 0
+        self.name = ""
+        self.raw_name = []
+
+
+class F2fsXattr:
+    """An extended attribute: full name (`security.selinux`) and raw value."""
+    name: str
+    value: list[int]
+    index: int
+
+    def __init__(self) -> None:
+        self.name = ""
+        self.value = []
+        self.index = 0
+
+
+class F2fsEntry:
+    """One item of a tree listing."""
+    path: str
+    ino: int
+    kind: str
+    mode: int
+    uid: int
+    gid: int
+    mtime: int
+    size: int
+    nlink: int
+    target: str
+    selinux: str
+    caps: str
+    rdevmajor: int
+    rdevminor: int
+    encrypted: bool
+    compressed: bool
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.ino = 0
+        self.kind = "file"
+        self.mode = 0
+        self.uid = 0
+        self.gid = 0
+        self.mtime = 0
+        self.size = 0
+        self.nlink = 1
+        self.target = ""
+        self.selinux = ""
+        self.caps = ""
+        self.rdevmajor = 0
+        self.rdevminor = 0
+        self.encrypted = False
+        self.compressed = False
+
+
+def f2fs_kind(mode: int) -> str:
+    """"dir", "file", "symlink", "chr", "blk", "fifo", "sock" or "other"."""
+    m: int = mode & S_IFMT
+    if m == S_IFDIR:
+        return "dir"
+    if m == S_IFREG:
+        return "file"
+    if m == S_IFLNK:
+        return "symlink"
+    if m == S_IFCHR:
+        return "chr"
+    if m == S_IFBLK:
+        return "blk"
+    if m == S_IFIFO:
+        return "fifo"
+    if m == S_IFSOCK:
+        return "sock"
+    return "other"
+
+
+# ------------------------------------------------------------------ raw access
+
+def _raw(img: F2fsImage, off: int, n: int) -> list[int]:
+    """`n` bytes at byte offset `off` of the file system (short at the end of the image)."""
+    if n <= 0:
+        return []
+    if off < 0:
+        raise ValueError("f2fs: negative offset")
+    if img.in_mem:
+        end: int = off + n
+        if end > len(img.mem):
+            end = len(img.mem)
+        if off >= end:
+            return []
+        return img.mem[off:end]
+    return fs.read_range(img.path, img.base + off, n)
+
+
+def _blk(img: F2fsImage, blkno: int) -> list[int]:
+    """Read one block through the metadata cache."""
+    if blkno in img.cache:
+        return img.cache[blkno]
+    if blkno < 0 or (blkno + 1) * F2FS_BLKSIZE > img.size:
+        raise ValueError("f2fs: block " + str(blkno) + " is outside the image")
+    b: list[int] = _raw(img, blkno * F2FS_BLKSIZE, F2FS_BLKSIZE)
+    if len(b) != F2FS_BLKSIZE:
+        raise ValueError("f2fs: block " + str(blkno) + " is truncated")
+    if len(img.cache) >= META_CACHE_MAX:
+        img.cache = {}
+    img.cache[blkno] = b
+    return b
+
+
+# ------------------------------------------------------------------ superblock
+
+def _parse_sb(img: F2fsImage, blkno: int) -> bool:
+    """Try the superblock in block `blkno`; fill `img` and return True when valid."""
+    if (blkno + 1) * F2FS_BLKSIZE > img.size:
+        return False
+    b: list[int] = _raw(img, blkno * F2FS_BLKSIZE, F2FS_BLKSIZE)
+    if len(b) != F2FS_BLKSIZE:
+        return False
+    o: int = F2FS_SUPER_OFFSET
+    if le32(b, o) != F2FS_MAGIC:
+        return False
+    feature: int = le32(b, o + 2180)
+    if (feature & FEATURE_SB_CHKSUM) != 0:
+        co: int = le32(b, o + 32)
+        if co + 4 > F2FS_BLKSIZE - o:
+            return False
+        if f2fs_crc32(b, o, co) != le32(b, o + co):
+            return False
+    if le32(b, o + 12) + le32(b, o + 8) != 12 or le32(b, o + 16) != 12:
+        return False
+    lbps: int = le32(b, o + 20)
+    if lbps != 9:
+        return False
+    img.feature = feature
+    img.major_ver = le16(b, o + 4)
+    img.minor_ver = le16(b, o + 6)
+    img.log_blocks_per_seg = lbps
+    img.blocks_per_seg = 1 << lbps
+    img.segs_per_sec = le32(b, o + 24)
+    img.secs_per_zone = le32(b, o + 28)
+    img.block_count = le64(b, o + 36)
+    img.segment_count = le32(b, o + 48)
+    img.cp_blkaddr = le32(b, o + 76)
+    img.sit_blkaddr = le32(b, o + 80)
+    img.nat_blkaddr = le32(b, o + 84)
+    img.ssa_blkaddr = le32(b, o + 88)
+    img.main_blkaddr = le32(b, o + 92)
+    img.root_ino = le32(b, o + 96)
+    img.node_ino = le32(b, o + 100)
+    img.meta_ino = le32(b, o + 104)
+    img.uuid = _hex(b, o + 108, 16)
+    name: str = ""
+    k: int = 0
+    while k < 512:
+        u: int = le16(b, o + 124 + 2 * k)
+        if u == 0:
+            break
+        if u < 0xD800 or u > 0xDFFF:
+            name += chr(u)
+        k += 1
+    img.volume_name = name
+    img.cp_payload = le32(b, o + 1664)
+    if img.cp_payload > 1000000:
+        img.cp_payload = 0
+    img.sb_index = blkno
+    return True
+
+
+def _cp_valid(img: F2fsImage, pack: int) -> int:
+    """Checkpoint version of the pack starting at block `pack`, or -1 if invalid."""
+    if pack + 2 > img.size // F2FS_BLKSIZE:
+        return -1
+    head: list[int] = _blk(img, pack)
+    ver: int = le64(head, 0)
+    co: int = le32(head, 164)
+    if co < 192 or co > F2FS_BLKSIZE - 4:
+        return -1
+    if f2fs_crc32(head, 0, co, F2FS_CP_SEED) != le32(head, co):
+        return -1
+    total: int = le32(head, 136)
+    if total < 2 or total > img.blocks_per_seg:
+        return -1
+    if pack + total > img.size // F2FS_BLKSIZE:
+        return -1
+    foot: list[int] = _blk(img, pack + total - 1)
+    if le64(foot, 0) != ver:
+        return -1
+    if f2fs_crc32(foot, 0, co, F2FS_CP_SEED) != le32(foot, co):
+        return -1
+    return ver
+
+
+def _add_journal(img: F2fsImage, blk: list[int], off: int) -> None:
+    """Read a NAT journal (le16 count, then 13 byte entries) at `off` of `blk`."""
+    n: int = le16(blk, off)
+    if n > 38:
+        n = 38
+    k: int = 0
+    while k < n:
+        p: int = off + 2 + k * 13
+        img.nat_journal_nid.append(le32(blk, p))
+        img.nat_journal_ino.append(le32(blk, p + 5))
+        img.nat_journal_addr.append(le32(blk, p + 9))
+        k += 1
+
+
+def _load_cp(img: F2fsImage) -> None:
+    p1: int = img.cp_blkaddr
+    p2: int = img.cp_blkaddr + img.blocks_per_seg
+    v1: int = _cp_valid(img, p1)
+    v2: int = _cp_valid(img, p2)
+    pack: int = p1
+    ver: int = v1
+    which: int = 1
+    if v2 >= 0 and (v1 < 0 or v2 > v1):
+        pack = p2
+        ver = v2
+        which = 2
+    if ver < 0:
+        raise ValueError("f2fs: no valid checkpoint")
+    head: list[int] = _blk(img, pack)
+    img.cp_pack = which
+    img.cp_ver = ver
+    img.cp_flags = le32(head, 132)
+    img.valid_node_count = le32(head, 144)
+    img.valid_inode_count = le32(head, 148)
+    sit_bytes: int = le32(head, 156)
+    nat_bytes: int = le32(head, 160)
+    off: int = 192
+    if (img.cp_flags & CP_LARGE_NAT_BITMAP_FLAG) != 0:
+        pass
+    elif img.cp_payload > 0:
+        pass
+    else:
+        off = 192 + sit_bytes
+    if nat_bytes > 4096 or off + nat_bytes > F2FS_BLKSIZE:
+        raise ValueError("f2fs: bad NAT bitmap size in checkpoint")
+    img.nat_bitmap = head[off:off + nat_bytes]
+    start_sum: int = le32(head, 140)
+    sum_blk: int = pack + start_sum
+    if start_sum == 0 or start_sum >= le32(head, 136):
+        return
+    sb: list[int] = _blk(img, sum_blk)
+    if (img.cp_flags & CP_COMPACT_SUM_FLAG) != 0:
+        _add_journal(img, sb, 0)
+    else:
+        _add_journal(img, sb, 3584)
+
+
+def f2fs_open(path: str, offset: int = 0) -> F2fsImage:
+    """Open the F2FS image in file `path` (the file system starts `offset`
+    bytes into the file). Raises ValueError when it is not a valid image."""
+    img: F2fsImage = F2fsImage()
+    img.path = path
+    img.base = offset
+    img.size = fs.file_size(path) - offset
+    _open_common(img)
+    return img
+
+
+def f2fs_open_bytes(data: list[int]) -> F2fsImage:
+    """Open an image held in memory (small images and tests)."""
+    img: F2fsImage = F2fsImage()
+    img.in_mem = True
+    img.mem = data
+    img.size = len(data)
+    _open_common(img)
+    return img
+
+
+def _open_common(img: F2fsImage) -> None:
+    if img.size < 3 * F2FS_BLKSIZE:
+        raise ValueError("f2fs: image is too small")
+    if not _parse_sb(img, 0):
+        if not _parse_sb(img, 1):
+            raise ValueError("f2fs: no valid superblock (magic 0xF2F52010 at offset 1024)")
+    if img.cp_blkaddr == 0 or img.nat_blkaddr == 0:
+        raise ValueError("f2fs: superblock layout is invalid")
+    if img.root_ino == 0 or img.root_ino > 0xFFFFFF:
+        raise ValueError("f2fs: superblock root inode is invalid")
+    _load_cp(img)
+
+
+def f2fs_is_image(path: str, offset: int = 0) -> bool:
+    """True when `path` has an F2FS superblock magic (cheap, reads 4 bytes)."""
+    if not fs.is_file(path):
+        return False
+    try:
+        h: list[int] = fs.read_range(path, offset + F2FS_SUPER_OFFSET, 4)
+        if len(h) == 4 and le32(h, 0) == F2FS_MAGIC:
+            return True
+        h = fs.read_range(path, offset + F2FS_BLKSIZE + F2FS_SUPER_OFFSET, 4)
+        return len(h) == 4 and le32(h, 0) == F2FS_MAGIC
+    except ValueError:
+        return False
+
+
+# ------------------------------------------------------------------ NAT and nodes
+
+def _nat_lookup(img: F2fsImage, nid: int) -> list[int]:
+    """[ino, block_addr] of node `nid`; block_addr 0 means not allocated."""
+    if nid in img.nat_cache:
+        return img.nat_cache[nid]
+    res: list[int] = [0, 0]
+    found: bool = False
+    j: int = len(img.nat_journal_nid) - 1
+    while j >= 0:
+        if img.nat_journal_nid[j] == nid:
+            res = [img.nat_journal_ino[j], img.nat_journal_addr[j]]
+            found = True
+            break
+        j -= 1
+    if not found:
+        block_off: int = nid // NAT_ENTRY_PER_BLOCK
+        seg_off: int = block_off >> img.log_blocks_per_seg
+        addr: int = img.nat_blkaddr + (seg_off << (img.log_blocks_per_seg + 1)) + (block_off & (img.blocks_per_seg - 1))
+        byte: int = block_off >> 3
+        if byte < len(img.nat_bitmap):
+            if (img.nat_bitmap[byte] & (0x80 >> (block_off & 7))) != 0:
+                addr += img.blocks_per_seg
+        b: list[int] = _blk(img, addr)
+        p: int = (nid % NAT_ENTRY_PER_BLOCK) * 9
+        res = [le32(b, p + 1), le32(b, p + 5)]
+    if len(img.nat_cache) > 400000:
+        img.nat_cache = {}
+    img.nat_cache[nid] = res
+    return res
+
+
+def _node(img: F2fsImage, nid: int) -> list[int]:
+    """The node block of `nid` (checked against its footer)."""
+    if nid == 0:
+        raise ValueError("f2fs: node id 0")
+    e: list[int] = _nat_lookup(img, nid)
+    if e[1] == 0 or e[1] == NEW_ADDR:
+        raise ValueError("f2fs: node " + str(nid) + " is not allocated")
+    b: list[int] = _blk(img, e[1])
+    if le32(b, NODE_FOOTER_OFF) != nid:
+        raise ValueError("f2fs: node " + str(nid) + " footer does not match (found " + str(le32(b, NODE_FOOTER_OFF)) + ")")
+    return b
+
+
+def f2fs_inode(img: F2fsImage, ino: int) -> F2fsInode:
+    """Parse inode `ino`. Raises ValueError for an unallocated or corrupt inode."""
+    b: list[int] = _node(img, ino)
+    if le32(b, NODE_FOOTER_OFF + 4) != ino:
+        raise ValueError("f2fs: node " + str(ino) + " is not an inode")
+    v: F2fsInode = F2fsInode()
+    v.ino = ino
+    v.raw = b
+    v.mode = le16(b, 0)
+    v.advise = b[2]
+    v.inline = b[3]
+    v.uid = le32(b, 4)
+    v.gid = le32(b, 8)
+    v.links = le32(b, 12)
+    v.size = le64(b, 16)
+    v.blocks = le64(b, 24)
+    v.atime = le64(b, 32)
+    v.ctime = le64(b, 40)
+    v.mtime = le64(b, 48)
+    v.flags = le32(b, 80)
+    v.pino = le32(b, 84)
+    v.xattr_nid = le32(b, 76)
+    nl: int = le32(b, 88)
+    if nl > 255:
+        raise ValueError("f2fs: inode " + str(ino) + " has a bad name length")
+    v.name = f2fs_name(b, 92, nl)
+    extra: int = 0
+    if (v.inline & EXTRA_ATTR) != 0:
+        extra = le16(b, 360)
+        if extra < 8 or extra > 600 or (extra % 4) != 0:
+            raise ValueError("f2fs: inode " + str(ino) + " has a bad extra attribute size")
+        v.extra_isize = extra
+        if extra >= 24:
+            v.crtime = le64(b, 372)
+        if extra >= 40:
+            v.compress_algorithm = b[392]
+    words: int = 0
+    if (v.inline & INLINE_XATTR) != 0:
+        words = DEF_INLINE_XATTR_ADDRS
+        if extra > 0 and (img.feature & FEATURE_FLEXIBLE_INLINE_XATTR) != 0:
+            words = le16(b, 362)
+    v.inline_xattr_words = words
+    v.addr_off = 360 + extra
+    v.addrs_n = DEF_ADDRS_PER_INODE - extra // 4 - words
+    if v.addrs_n < 2:
+        raise ValueError("f2fs: inode " + str(ino) + " has a bad address count")
+    v.nids = [le32(b, 4052), le32(b, 4056), le32(b, 4060), le32(b, 4064), le32(b, 4068)]
+    return v
+
+
+def f2fs_is_encrypted(v: F2fsInode) -> bool:
+    return (v.advise & 0x04) != 0
+
+
+def f2fs_is_compressed(v: F2fsInode) -> bool:
+    return (v.flags & 0x04) != 0
+
+
+def _dn_addr(img: F2fsImage, nid: int, idx: int) -> int:
+    if nid == 0:
+        return 0
+    b: list[int] = _node(img, nid)
+    return le32(b, idx * 4)
+
+
+def _nid_at(img: F2fsImage, nid: int, idx: int) -> int:
+    if nid == 0:
+        return 0
+    b: list[int] = _node(img, nid)
+    return le32(b, idx * 4)
+
+
+def f2fs_block_addr(img: F2fsImage, v: F2fsInode, idx: int) -> int:
+    """Block address of logical block `idx` of the file (0 = hole, NEW_ADDR = allocated but never written)."""
+    if idx < 0:
+        raise ValueError("f2fs: negative block index")
+    n: int = v.addrs_n
+    if idx < n:
+        return le32(v.raw, v.addr_off + 4 * idx)
+    idx -= n
+    per: int = ADDRS_PER_BLOCK
+    if idx < per:
+        return _dn_addr(img, v.nids[0], idx)
+    idx -= per
+    if idx < per:
+        return _dn_addr(img, v.nids[1], idx)
+    idx -= per
+    sq: int = per * per
+    if idx < sq:
+        d1: int = _nid_at(img, v.nids[2], idx // per)
+        return _dn_addr(img, d1, idx % per)
+    idx -= sq
+    if idx < sq:
+        d2: int = _nid_at(img, v.nids[3], idx // per)
+        return _dn_addr(img, d2, idx % per)
+    idx -= sq
+    if idx < sq * per:
+        l1: int = _nid_at(img, v.nids[4], idx // sq)
+        l2: int = _nid_at(img, l1, (idx // per) % per)
+        return _dn_addr(img, l2, idx % per)
+    raise ValueError("f2fs: block index is beyond the maximum file size")
+
+
+# ------------------------------------------------------------------ file data
+
+def f2fs_max_inline(v: F2fsInode) -> int:
+    """Largest inline data (or inline dentry area) of the inode, in bytes."""
+    return (v.addrs_n - 1) * 4
+
+
+def f2fs_read_data(img: F2fsImage, v: F2fsInode, offset: int, count: int) -> list[int]:
+    """Up to `count` bytes of file content from `offset` (short at the end of
+    the file). Holes read as zeros. Raises ValueError for compressed or
+    encrypted files and for corrupt block maps. Memory use is `count` bytes."""
+    if f2fs_is_compressed(v):
+        raise ValueError("f2fs: compressed file (i_flags COMPR) is not supported: inode " + str(v.ino))
+    if f2fs_is_encrypted(v):
+        raise ValueError("f2fs: encrypted file contents are not supported: inode " + str(v.ino))
+    if offset < 0 or count < 0:
+        raise ValueError("f2fs: negative range")
+    end: int = offset + count
+    if end > v.size:
+        end = v.size
+    if offset >= end:
+        return []
+    if (v.inline & INLINE_DATA) != 0:
+        mx: int = f2fs_max_inline(v)
+        if v.size > mx:
+            raise ValueError("f2fs: inline data size exceeds the inode in inode " + str(v.ino))
+        return v.raw[v.addr_off + 4 + offset:v.addr_off + 4 + end]
+    out: list[int] = []
+    bs: int = F2FS_BLKSIZE
+    first: int = offset // bs
+    last: int = (end - 1) // bs
+    idx: int = first
+    while idx <= last:
+        addr: int = f2fs_block_addr(img, v, idx)
+        # the run of blocks from idx that are physically consecutive (or all holes)
+        run: int = 1
+        hole: bool = (addr == NULL_ADDR or addr == NEW_ADDR)
+        while idx + run <= last and run < 256:
+            nxt: int = f2fs_block_addr(img, v, idx + run)
+            if hole:
+                if nxt != NULL_ADDR and nxt != NEW_ADDR:
+                    break
+            else:
+                if nxt != addr + run:
+                    break
+            run += 1
+        if addr == COMPRESS_ADDR:
+            raise ValueError("f2fs: compressed cluster in inode " + str(v.ino))
+        piece: list[int] = []
+        if hole:
+            piece = [0] * (run * bs)
+        else:
+            if addr + run > img.size // bs:
+                raise ValueError("f2fs: data block " + str(addr) + " is outside the image")
+            piece = _raw(img, addr * bs, run * bs)
+            if len(piece) != run * bs:
+                raise ValueError("f2fs: data block " + str(addr) + " is truncated")
+        s: int = 0
+        if idx == first:
+            s = offset - first * bs
+        e: int = run * bs
+        if idx + run - 1 == last:
+            e = end - idx * bs
+        if s == 0 and e == len(piece):
+            out += piece
+        else:
+            out += piece[s:e]
+        idx += run
+    return out
+
+
+def f2fs_read_file(img: F2fsImage, v: F2fsInode) -> list[int]:
+    """The whole content of the file (loads `size` bytes in memory)."""
+    return f2fs_read_data(img, v, 0, v.size)
+
+
+def f2fs_readlink(img: F2fsImage, v: F2fsInode) -> str:
+    """Target of a symlink inode."""
+    if v.size > 4096:
+        raise ValueError("f2fs: symlink target is too long in inode " + str(v.ino))
+    d: list[int] = f2fs_read_data(img, v, 0, v.size)
+    return f2fs_name(d, 0, len(d))
+
+
+def f2fs_rdev(v: F2fsInode) -> list[int]:
+    """[major, minor] of a device node (stored in the first address words)."""
+    a0: int = le32(v.raw, v.addr_off)
+    if a0 != 0:
+        return [(a0 >> 8) & 255, a0 & 255]
+    a1: int = le32(v.raw, v.addr_off + 4)
+    return [(a1 & 0xFFF00) >> 8, (a1 & 255) | ((a1 >> 12) & 0xFFF00)]
+
+
+# ------------------------------------------------------------------ directories
+
+def _dentries(buf: list[int], bitmap_off: int, nr: int, dent_off: int, name_off: int, out: list[F2fsDirEntry]) -> None:
+    i: int = 0
+    while i < nr:
+        if (buf[bitmap_off + (i >> 3)] & (1 << (i & 7))) == 0:
+            i += 1
+            continue
+        p: int = dent_off + i * DIR_ENTRY_SIZE
+        nlen: int = le16(buf, p + 8)
+        slots: int = (nlen + SLOT_LEN - 1) // SLOT_LEN
+        ino: int = le32(buf, p + 4)
+        if nlen == 0 or slots == 0 or i + slots > nr:
+            i += 1
+            continue
+        e: F2fsDirEntry = F2fsDirEntry()
+        e.hash_code = le32(buf, p)
+        e.ino = ino
+        e.file_type = buf[p + 10]
+        e.raw_name = buf[name_off + i * SLOT_LEN:name_off + i * SLOT_LEN + nlen]
+        e.name = f2fs_name(buf, name_off + i * SLOT_LEN, nlen)
+        if ino != 0:
+            out.append(e)
+        i += slots
+
+
+def f2fs_read_dir(img: F2fsImage, v: F2fsInode) -> list[F2fsDirEntry]:
+    """Entries of directory inode `v` in storage order, without "." and "..".
+    Handles inline dentries and ordinary dentry blocks. For an encrypted
+    directory the names are the stored (encrypted) bytes in hex."""
+    out: list[F2fsDirEntry] = []
+    if (v.mode & S_IFMT) != S_IFDIR:
+        raise ValueError("f2fs: inode " + str(v.ino) + " is not a directory")
+    raw_all: list[F2fsDirEntry] = []
+    if (v.inline & INLINE_DENTRY) != 0:
+        mx: int = f2fs_max_inline(v)
+        nr: int = (mx * 8) // ((DIR_ENTRY_SIZE + SLOT_LEN) * 8 + 1)
+        bm: int = (nr + 7) // 8
+        reserved: int = mx - ((DIR_ENTRY_SIZE + SLOT_LEN) * nr + bm)
+        base: int = v.addr_off + 4
+        _dentries(v.raw, base, nr, base + bm + reserved, base + bm + reserved + DIR_ENTRY_SIZE * nr, raw_all)
+    else:
+        nblocks: int = (v.size + F2FS_BLKSIZE - 1) // F2FS_BLKSIZE
+        if nblocks > 1048576:
+            raise ValueError("f2fs: directory is implausibly large in inode " + str(v.ino))
+        idx: int = 0
+        while idx < nblocks:
+            addr: int = f2fs_block_addr(img, v, idx)
+            if addr != NULL_ADDR and addr != NEW_ADDR:
+                blk: list[int] = _blk(img, addr)
+                _dentries(blk, 0, NR_DENTRY_IN_BLOCK, 30, 30 + DIR_ENTRY_SIZE * NR_DENTRY_IN_BLOCK, raw_all)
+            idx += 1
+    enc: bool = f2fs_is_encrypted(v)
+    for e in raw_all:
+        if enc:
+            e.name = "enc-" + _hex(e.raw_name, 0, len(e.raw_name))
+        elif e.name == "." or e.name == "..":
+            continue
+        out.append(e)
+    return out
+
+
+def f2fs_lookup(img: F2fsImage, path: str) -> int:
+    """Inode number of an absolute path such as "/system/bin/sh" (symlinks are
+    not followed). Raises ValueError when a component does not exist."""
+    ino: int = img.root_ino
+    for part in path.split("/"):
+        if part == "" or part == ".":
+            continue
+        v: F2fsInode = f2fs_inode(img, ino)
+        found: int = 0
+        for e in f2fs_read_dir(img, v):
+            if e.name == part:
+                found = e.ino
+                break
+        if found == 0:
+            raise ValueError("f2fs: no such file or directory: " + path)
+        ino = found
+    return ino
+
+
+# ------------------------------------------------------------------ xattr
+
+def _xattr_prefix(index: int) -> str:
+    if index == 1:
+        return "user."
+    if index == 2:
+        return "system.posix_acl_access"
+    if index == 3:
+        return "system.posix_acl_default"
+    if index == 4:
+        return "trusted."
+    if index == 6:
+        return "security."
+    if index == 7:
+        return "f2fs.advise."
+    return "f2fs.index" + str(index) + "."
+
+
+def f2fs_xattrs(img: F2fsImage, v: F2fsInode) -> list[F2fsXattr]:
+    """All extended attributes of the inode (inline area first, then the xattr node)."""
+    buf: list[int] = []
+    if v.inline_xattr_words > 0:
+        so: int = 4052 - v.inline_xattr_words * 4
+        if so < v.addr_off:
+            raise ValueError("f2fs: inline xattr area overlaps the inode header in inode " + str(v.ino))
+        buf = v.raw[so:4052]
+    if v.xattr_nid != 0:
+        xb: list[int] = _node(img, v.xattr_nid)
+        buf += xb[0:NODE_FOOTER_OFF]
+    out: list[F2fsXattr] = []
+    if len(buf) < 12:
+        return out
+    if le32(buf, 0) != XATTR_MAGIC:
+        return out
+    p: int = 8
+    while p + 4 <= len(buf):
+        if le32(buf, p) == 0:
+            break
+        nl: int = buf[p + 1]
+        vs: int = le16(buf, p + 2)
+        if p + 4 + nl + vs > len(buf):
+            raise ValueError("f2fs: xattr entry runs past its area in inode " + str(v.ino))
+        x: F2fsXattr = F2fsXattr()
+        x.index = buf[p]
+        x.name = _xattr_prefix(buf[p]) + f2fs_name(buf, p + 4, nl)
+        if buf[p] == 2 or buf[p] == 3:
+            x.name = _xattr_prefix(buf[p])
+        x.value = buf[p + 4 + nl:p + 4 + nl + vs]
+        out.append(x)
+        p += (4 + nl + vs + 3) & 0xFFFFFFFC
+    return out
+
+
+def f2fs_xattr_get(img: F2fsImage, v: F2fsInode, name: str) -> list[int]:
+    """Value of the named attribute, or an empty list."""
+    for x in f2fs_xattrs(img, v):
+        if x.name == name:
+            return x.value
+    return []
+
+
+def f2fs_selinux(img: F2fsImage, v: F2fsInode) -> str:
+    """The `security.selinux` label without its trailing NUL ("" if none)."""
+    d: list[int] = f2fs_xattr_get(img, v, "security.selinux")
+    n: int = len(d)
+    while n > 0 and d[n - 1] == 0:
+        n -= 1
+    return f2fs_text(d, 0, n)
+
+
+# ------------------------------------------------------------------ tree
+
+def _entry_of(img: F2fsImage, v: F2fsInode, path: str) -> F2fsEntry:
+    e: F2fsEntry = F2fsEntry()
+    e.path = path
+    e.ino = v.ino
+    e.mode = v.mode & 0xFFFF
+    e.kind = f2fs_kind(v.mode)
+    e.uid = v.uid
+    e.gid = v.gid
+    e.mtime = v.mtime
+    e.size = v.size
+    e.nlink = v.links
+    e.encrypted = f2fs_is_encrypted(v)
+    e.compressed = f2fs_is_compressed(v)
+    if e.kind == "dir" or e.kind == "fifo" or e.kind == "sock":
+        if e.kind != "dir":
+            e.size = 0
+    if e.kind == "symlink" and not e.encrypted:
+        e.target = f2fs_readlink(img, v)
+    if e.kind == "chr" or e.kind == "blk":
+        rd: list[int] = f2fs_rdev(v)
+        e.rdevmajor = rd[0]
+        e.rdevminor = rd[1]
+        e.size = 0
+    if v.inline_xattr_words > 0 or v.xattr_nid != 0:
+        e.selinux = f2fs_selinux(img, v)
+        e.caps = f2fs_hex(f2fs_xattr_get(img, v, "security.capability"))
+    return e
+
+
+def _walk(img: F2fsImage, v: F2fsInode, path: str, depth: int, seen: dict[int, bool], out: list[F2fsEntry]) -> None:
+    if depth > MAX_DEPTH:
+        raise ValueError("f2fs: directory nesting is too deep (loop?) at " + path)
+    if v.ino in seen and seen[v.ino]:
+        raise ValueError("f2fs: directory loop at " + path)
+    seen[v.ino] = True
+    for d in f2fs_read_dir(img, v):
+        child: F2fsInode = f2fs_inode(img, d.ino)
+        p: str = d.name
+        if path != "":
+            p = path + "/" + d.name
+        out.append(_entry_of(img, child, p))
+        if (child.mode & S_IFMT) == S_IFDIR and not f2fs_is_encrypted(child):
+            _walk(img, child, p, depth + 1, seen, out)
+    seen[v.ino] = False
+
+
+def f2fs_walk(img: F2fsImage) -> list[F2fsEntry]:
+    """Every item of the tree, parents before children, root first (path "")."""
+    root: F2fsInode = f2fs_inode(img, img.root_ino)
+    if (root.mode & S_IFMT) != S_IFDIR:
+        raise ValueError("f2fs: the root inode is not a directory")
+    out: list[F2fsEntry] = []
+    out.append(_entry_of(img, root, ""))
+    seen: dict[int, bool] = {}
+    _walk(img, root, "", 0, seen, out)
+    return out

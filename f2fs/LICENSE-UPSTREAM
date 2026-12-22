@@ -1,0 +1,8 @@
+Format definition: the F2FS (Flash-Friendly File System) on-disk format, as described in the Linux kernel
+Documentation/filesystems/f2fs.rst and its public on-disk structure definitions (superblock, checkpoint,
+NAT, node, inode, dentry and xattr layouts). The kernel documentation is GPL-2.0 licensed; this module takes
+only the facts of the format (field offsets, sizes, flag values) from it.
+
+This module contains no code from the Linux kernel, f2fs-tools or any other project. It is written from the
+format description and checked against images built by the test suite from the same description. It has
+not yet been checked against an image made by mkfs.f2fs (none was available when v0.1.0 was written).

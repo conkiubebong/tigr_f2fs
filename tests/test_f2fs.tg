@@ -1,0 +1,842 @@
+"""Tests for tigr_f2fs against an image built here from the format description.
+
+The builder writes a small synthetic F2FS image (superblock with checksum and
+copy, two checkpoint packs, NAT with both copies and a journal, node blocks,
+dentry blocks, inline data, inline dentries, xattrs) into the work folder.
+It is NOT a real mkfs.f2fs image; real images are checked separately.
+"""
+
+import tigrfs_windows as fs
+from f2fs import F2fsImage, F2fsInode, F2fsEntry, F2fsDirEntry, F2fsXattr
+from f2fs import f2fs_open, f2fs_is_image, f2fs_inode, f2fs_read_data, f2fs_read_file, f2fs_readlink, f2fs_read_dir
+from f2fs import f2fs_lookup, f2fs_walk, f2fs_xattrs, f2fs_selinux, f2fs_rdev, f2fs_block_addr, f2fs_crc32, f2fs_text
+from f2fs.files import f2fs_file_extract
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+
+
+def p16(b: list[int], o: int, v: int) -> None:
+    b[o] = v & 255
+    b[o + 1] = (v >> 8) & 255
+
+
+def p32(b: list[int], o: int, v: int) -> None:
+    p16(b, o, v & 0xFFFF)
+    p16(b, o + 2, (v >> 16) & 0xFFFF)
+
+
+def p64(b: list[int], o: int, v: int) -> None:
+    p32(b, o, v & 0xFFFFFFFF)
+    p32(b, o + 4, (v >> 32) & 0xFFFFFFFF)
+
+
+def blank() -> list[int]:
+    return [0] * 4096
+
+
+def text(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+def utf8(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        c: int = ord(ch)
+        if c < 0x80:
+            out.append(c)
+        elif c < 0x800:
+            out.append(0xC0 | (c >> 6))
+            out.append(0x80 | (c & 63))
+        else:
+            out.append(0xE0 | (c >> 12))
+            out.append(0x80 | ((c >> 6) & 63))
+            out.append(0x80 | (c & 63))
+    return out
+
+
+def pat(marker: int) -> list[int]:
+    out: list[int] = []
+    j: int = 0
+    while j < 4096:
+        out.append((marker * 7 + j) & 255)
+        j += 1
+    return out
+
+
+FEATURE: int = 0x8 | 0x40 | 0x800
+S_DIR: int = 16877
+S_REG: int = 33188
+S_LNK: int = 41471
+S_CHR: int = 8630
+S_FIFO: int = 4516
+CP_BLK: int = 512
+NAT_BLK: int = 2048
+SSA_BLK: int = 3072
+MAIN_BLK: int = 3584
+TOTAL_BLOCKS: int = 7680
+
+
+class Builder:
+    path: str
+    next_blk: int
+    next_nid: int
+    nat: dict[int, list[int]]
+    nat_a: dict[int, list[int]]
+    journal1: list[list[int]]
+    journal2: list[list[int]]
+    ver: int
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.next_blk = MAIN_BLK
+        self.next_nid = 100
+        self.nat = {}
+        self.nat_a = {}
+        self.journal1 = []
+        self.journal2 = []
+        self.ver = 7
+
+    def wr(self, blk: int, data: list[int]) -> None:
+        fs.write_range(self.path, blk * 4096, data)
+
+    def alloc(self) -> int:
+        b: int = self.next_blk
+        self.next_blk += 1
+        return b
+
+    def nid(self) -> int:
+        n: int = self.next_nid
+        self.next_nid += 1
+        return n
+
+    def data(self, marker: int) -> int:
+        a: int = self.alloc()
+        self.wr(a, pat(marker))
+        return a
+
+    def node(self, nid: int, ino: int, b: list[int]) -> int:
+        """Write node block `b` for `nid`, register it in the NAT, return its address."""
+        p32(b, 4072, nid)
+        p32(b, 4076, ino)
+        p64(b, 4084, self.ver)
+        a: int = self.alloc()
+        self.wr(a, b)
+        self.nat[nid] = [ino, a]
+        return a
+
+    def inode(self, mode: int, size: int, inline: int) -> list[int]:
+        b: list[int] = blank()
+        p16(b, 0, mode)
+        b[3] = inline
+        p32(b, 4, 1000)
+        p32(b, 8, 2000)
+        p32(b, 12, 1)
+        p64(b, 16, size)
+        p64(b, 48, 1700000000)
+        return b
+
+    def set_addr(self, b: list[int], off: int, idx: int, v: int) -> None:
+        p32(b, off + 4 * idx, v)
+
+    def finish_nat(self) -> None:
+        blocks: dict[int, list[int]] = {}
+        for nid in self.nat:
+            bo: int = nid // 455
+            if bo not in blocks:
+                blocks[bo] = blank()
+            e: list[int] = self.nat[nid]
+            q: int = (nid % 455) * 9
+            p32(blocks[bo], q + 1, e[0])
+            p32(blocks[bo], q + 5, e[1])
+        for bo in blocks:
+            copy_b: int = 0
+            if bo == 1:
+                copy_b = 512
+            self.wr(NAT_BLK + bo + copy_b, blocks[bo])
+        for nid in self.nat_a:
+            e2: list[int] = self.nat_a[nid]
+            blk: list[int] = blank()
+            p32(blk, (nid % 455) * 9 + 1, e2[0])
+            p32(blk, (nid % 455) * 9 + 5, e2[1])
+            self.wr(NAT_BLK + nid // 455, blk)
+
+    def write_pack(self, base: int, ver: int, compact: bool, journal: list[list[int]], bad_crc: bool) -> None:
+        h: list[int] = blank()
+        p64(h, 0, ver)
+        p32(h, 132, 1 | 4 if compact else 1)
+        p32(h, 136, 3)
+        p32(h, 140, 1)
+        p32(h, 144, 30)
+        p32(h, 148, 20)
+        p32(h, 156, 64)
+        p32(h, 160, 64)
+        p32(h, 164, 4092)
+        h[192 + 64] = 0x40
+        crc: int = f2fs_crc32(h, 0, 4092, 0xF2F52010)
+        if bad_crc:
+            crc = crc ^ 1
+        p32(h, 4092, crc)
+        self.wr(base, h)
+        self.wr(base + 2, h)
+        s: list[int] = blank()
+        off: int = 0
+        if not compact:
+            off = 3584
+        p16(s, off, len(journal))
+        k: int = 0
+        while k < len(journal):
+            q: int = off + 2 + 13 * k
+            p32(s, q, journal[k][0])
+            p32(s, q + 5, journal[k][1])
+            p32(s, q + 9, journal[k][2])
+            k += 1
+        self.wr(base + 1, s)
+
+    def finish(self) -> None:
+        self.finish_nat()
+        self.write_pack(CP_BLK, 5, False, self.journal1, False)
+        self.write_pack(CP_BLK + 512, self.ver, True, self.journal2, False)
+        sb: list[int] = blank()
+        o: int = 1024
+        p32(sb, o, 0xF2F52010)
+        p16(sb, o + 4, 1)
+        p16(sb, o + 6, 16)
+        p32(sb, o + 8, 9)
+        p32(sb, o + 12, 3)
+        p32(sb, o + 16, 12)
+        p32(sb, o + 20, 9)
+        p32(sb, o + 24, 1)
+        p32(sb, o + 28, 1)
+        p32(sb, o + 32, 3068)
+        p64(sb, o + 36, TOTAL_BLOCKS)
+        p32(sb, o + 44, 15)
+        p32(sb, o + 48, 15)
+        p32(sb, o + 52, 2)
+        p32(sb, o + 56, 1)
+        p32(sb, o + 60, 2)
+        p32(sb, o + 64, 1)
+        p32(sb, o + 68, 9)
+        p32(sb, o + 72, 0)
+        p32(sb, o + 76, CP_BLK)
+        p32(sb, o + 80, 1536)
+        p32(sb, o + 84, NAT_BLK)
+        p32(sb, o + 88, SSA_BLK)
+        p32(sb, o + 92, MAIN_BLK)
+        p32(sb, o + 96, 3)
+        p32(sb, o + 100, 1)
+        p32(sb, o + 104, 2)
+        sb[o + 108] = 0xAB
+        sb[o + 123] = 0xCD
+        vn: str = "TESTVOL"
+        k: int = 0
+        while k < len(vn):
+            p16(sb, o + 124 + 2 * k, ord(vn[k]))
+            k += 1
+        p32(sb, o + 1664, 0)
+        p32(sb, o + 2180, FEATURE)
+        p32(sb, o + 3068, f2fs_crc32(sb, o, 3068, 0xF2F52010))
+        self.wr(0, sb)
+        self.wr(1, sb)
+        self.wr(TOTAL_BLOCKS - 1, blank())
+
+
+def dentries(buf: list[int], bm: int, nr: int, dent_off: int, name_off: int, names: list[str], inos: list[int], types: list[int]) -> None:
+    slot: int = 0
+    k: int = 0
+    while k < len(names):
+        raw: list[int] = utf8(names[k])
+        n: int = (len(raw) + 7) // 8
+        q: int = dent_off + slot * 11
+        p32(buf, q, 12345 + k)
+        p32(buf, q + 4, inos[k])
+        p16(buf, q + 8, len(raw))
+        buf[q + 10] = types[k]
+        j: int = 0
+        while j < len(raw):
+            buf[name_off + slot * 8 + j] = raw[j]
+            j += 1
+        s: int = 0
+        while s < n:
+            buf[bm + ((slot + s) >> 3)] = buf[bm + ((slot + s) >> 3)] | (1 << ((slot + s) & 7))
+            s += 1
+        slot += n
+        k += 1
+
+
+def dent_block(names: list[str], inos: list[int], types: list[int]) -> list[int]:
+    b: list[int] = blank()
+    dentries(b, 0, 214, 30, 30 + 214 * 11, names, inos, types)
+    return b
+
+
+def xattr_entry(index: int, name: str, value: list[int]) -> list[int]:
+    out: list[int] = [index, len(name), len(value) & 255, len(value) >> 8]
+    out += text(name)
+    out += value
+    while len(out) % 4 != 0:
+        out.append(0)
+    return out
+
+
+def build(path: str, full: bool) -> None:
+    if fs.exists(path):
+        fs.remove_file(path)
+    fs.write_file(path, [])
+    fs.write_range(path, TOTAL_BLOCKS * 4096 - 1, [0])
+    b: Builder = Builder(path)
+    # ---- ino 5: hello.txt, inline data
+    h: list[int] = b.inode(S_REG, 10, 0x02 | 0x08)
+    k: int = 0
+    for ch in text("hello f2fs"):
+        h[360 + 4 + k] = ch
+        k += 1
+    b.nat[5] = [5, b.node(5, 5, h)]
+    # ---- ino 6: big.bin
+    nids: dict[str, int] = {}
+    mapping: list[list[int]] = []
+    ia: int = b.data(1)
+    ib: int = b.data(2)
+    b.data(3)
+    b.data(4)
+    ix: int = b.data(5)
+    ic: int = b.data(6)
+    ic2: int = b.data(7)
+    last_idx: int = 923 + 1017
+    big: list[int] = b.inode(S_REG, 0, 0)
+    b.set_addr(big, 360, 0, ia)
+    b.set_addr(big, 360, 1, ib)
+    b.set_addr(big, 360, 2, ib + 1)
+    b.set_addr(big, 360, 3, ib + 2)
+    b.set_addr(big, 360, 922, ix)
+    b.set_addr(big, 360, 50, 0xFFFFFFFF)
+    dn0: list[int] = blank()
+    p32(dn0, 0, ic)
+    p32(dn0, 4 * 1017, ic2)
+    n_dn0: int = b.nid()
+    b.node(n_dn0, 6, dn0)
+    p32(big, 4052, n_dn0)
+    ie: int = 0
+    if_: int = 0
+    ig: int = 0
+    ih: int = 0
+    ii: int = 0
+    id_: int = 0
+    if full:
+        id_ = b.data(8)
+        dn1: list[int] = blank()
+        p32(dn1, 0, id_)
+        n_dn1: int = b.nid()
+        b.node(n_dn1, 6, dn1)
+        p32(big, 4056, n_dn1)
+        ie = b.data(9)
+        if_ = b.data(10)
+        dnx0: list[int] = blank()
+        p32(dnx0, 0, ie)
+        dnx1: list[int] = blank()
+        p32(dnx1, 4 * 5, if_)
+        n_dnx0: int = b.nid()
+        n_dnx1: int = b.nid()
+        b.node(n_dnx0, 6, dnx0)
+        b.node(n_dnx1, 6, dnx1)
+        ind0: list[int] = blank()
+        p32(ind0, 0, n_dnx0)
+        p32(ind0, 4, n_dnx1)
+        n_ind0: int = b.nid()
+        b.node(n_ind0, 6, ind0)
+        p32(big, 4060, n_ind0)
+        ig = b.data(11)
+        dng: list[int] = blank()
+        p32(dng, 0, ig)
+        n_dng: int = b.nid()
+        b.node(n_dng, 6, dng)
+        ind1: list[int] = blank()
+        p32(ind1, 0, n_dng)
+        n_ind1: int = b.nid()
+        b.node(n_ind1, 6, ind1)
+        p32(big, 4064, n_ind1)
+        ih = b.data(12)
+        ii = b.data(13)
+        dnh: list[int] = blank()
+        p32(dnh, 0, ih)
+        dni: list[int] = blank()
+        p32(dni, 4 * 3, ii)
+        n_dnh: int = b.nid()
+        n_dni: int = b.nid()
+        b.node(n_dnh, 6, dnh)
+        b.node(n_dni, 6, dni)
+        l1a: list[int] = blank()
+        p32(l1a, 0, n_dnh)
+        l1b: list[int] = blank()
+        p32(l1b, 4 * 2, n_dni)
+        n_l1a: int = b.nid()
+        n_l1b: int = b.nid()
+        b.node(n_l1a, 6, l1a)
+        b.node(n_l1b, 6, l1b)
+        dbl: list[int] = blank()
+        p32(dbl, 0, n_l1a)
+        p32(dbl, 4, n_l1b)
+        n_dbl: int = b.nid()
+        b.node(n_dbl, 6, dbl)
+        p32(big, 4068, n_dbl)
+    big_size: int = (last_idx + 1) * 4096 - 100
+    if full:
+        big_size = ((923 + 2036 + 2 * 1018 * 1018 + 1018 * 1018 + 2 * 1018 + 3) + 1) * 4096 - 100
+    p64(big, 16, big_size)
+    b.node(6, 6, big)
+    # ---- ino 7: symlink inline; ino 24: long symlink in a data block
+    sl: list[int] = b.inode(S_LNK, 9, 0x02 | 0x08)
+    k = 0
+    for ch2 in text("hello.txt"):
+        sl[364 + k] = ch2
+        k += 1
+    b.node(7, 7, sl)
+    long_target: str = "/" + "a" * 299
+    ls: list[int] = b.inode(S_LNK, 300, 0)
+    lblk: int = b.alloc()
+    lt: list[int] = blank()
+    k = 0
+    for ch3 in text(long_target):
+        lt[k] = ch3
+        k += 1
+    b.wr(lblk, lt)
+    b.set_addr(ls, 360, 0, lblk)
+    b.node(24, 24, ls)
+    # ---- ino 8: char device 5:1 (old encoding), ino 12 fifo
+    dv: list[int] = b.inode(S_CHR, 0, 0)
+    p32(dv, 360, 0x0501)
+    b.node(8, 8, dv)
+    b.node(12, 12, b.inode(S_FIFO, 0, 0))
+    # ---- ino 9: xattrs split between inline area and xattr node 20
+    comb: list[int] = [0x11, 0x20, 0xF5, 0xF2, 1, 0, 0, 0]
+    comb += xattr_entry(6, "selinux", text("u:object_r:system_file:s0") + [0])
+    bigval: list[int] = []
+    k = 0
+    while k < 300:
+        bigval.append((k * 3) & 255)
+        k += 1
+    comb += xattr_entry(1, "bigattr", bigval)
+    comb += xattr_entry(4, "t", [7, 7, 7])
+    comb += [0, 0, 0, 0]
+    sx: list[int] = b.inode(S_REG, 4, 0x01 | 0x02 | 0x08)
+    k = 0
+    while k < 200:
+        sx[3852 + k] = comb[k]
+        k += 1
+    sx[364] = 100
+    sx[365] = 97
+    sx[366] = 116
+    sx[367] = 97
+    # inline data does not fit when xattr takes 50 words? (923-50-1)*4 = 3488 bytes, fine
+    xn: list[int] = blank()
+    k = 200
+    while k < len(comb):
+        xn[k - 200] = comb[k]
+        k += 1
+    b.node(20, 9, xn)
+    b.nat[20] = [9, b.nat[20][1]]
+    p32(sx, 76, 20)
+    b.node(9, 9, sx)
+    # ---- ino 10: long name file with data, ino 11: hole file
+    ln: list[int] = b.inode(S_REG, 4096 * 2, 0)
+    b.set_addr(ln, 360, 0, b.data(20))
+    b.set_addr(ln, 360, 1, 0xFFFFFFFF)
+    b.node(10, 10, ln)
+    hl: list[int] = b.inode(S_REG, 4096 * 3 + 5, 0)
+    b.set_addr(hl, 360, 1, 0xFFFFFFFF)
+    b.node(11, 11, hl)
+    # ---- ino 13: only in the NAT journal; ino 14: stale in NAT, fixed by journal
+    jf: list[int] = b.inode(S_REG, 7, 0x02 | 0x08)
+    k = 0
+    for ch5 in text("journal"):
+        jf[364 + k] = ch5
+        k += 1
+    p32(jf, 4072, 13)
+    p32(jf, 4076, 13)
+    ja: int = b.alloc()
+    b.wr(ja, jf)
+    b.journal2.append([13, 13, ja])
+    old: list[int] = b.inode(S_REG, 3, 0x02 | 0x08)
+    old[364] = 79
+    old[365] = 76
+    old[366] = 68
+    b.node(14, 14, old)
+    new14: list[int] = b.inode(S_REG, 3, 0x02 | 0x08)
+    new14[364] = 78
+    new14[365] = 69
+    new14[366] = 87
+    p32(new14, 4072, 14)
+    p32(new14, 4076, 14)
+    na: int = b.alloc()
+    b.wr(na, new14)
+    b.journal2.append([14, 14, na])
+    # pack 1 (older, non compact summary) knows an old state of 14 only
+    b.journal1.append([14, 14, b.nat[14][1]])
+    # ---- ino 21 compressed file, ino 22 encrypted dir, ino 23 far.txt (nid 500)
+    cf: list[int] = b.inode(S_REG, 100, 0)
+    p32(cf, 80, 0x04)
+    b.node(21, 21, cf)
+    ed: list[int] = b.inode(S_DIR, 4096, 0)
+    ed[2] = 0x04
+    edb: int = b.alloc()
+    eb: list[int] = blank()
+    dentries(eb, 0, 214, 30, 30 + 214 * 11, ["abc"], [30], [1])
+    eb[30 + 214 * 11] = 1
+    eb[30 + 214 * 11 + 1] = 2
+    eb[30 + 214 * 11 + 2] = 250
+    b.wr(edb, eb)
+    b.set_addr(ed, 360, 0, edb)
+    b.node(22, 22, ed)
+    far: list[int] = b.inode(S_REG, 8, 0x02 | 0x08)
+    k = 0
+    for ch6 in text("far data"):
+        far[364 + k] = ch6
+        k += 1
+    b.node(500, 500, far)
+    dec: list[int] = b.inode(S_REG, 5, 0x02 | 0x08)
+    k = 0
+    for ch7 in text("WRONG"):
+        dec[364 + k] = ch7
+        k += 1
+    p32(dec, 4072, 500)
+    p32(dec, 4076, 500)
+    da: int = b.alloc()
+    b.wr(da, dec)
+    b.nat_a[500] = [500, da]
+    # ---- ino 4: system (inline dentry), 15: bin, 16: sh (extra attr + flexible xattr), 17 build.prop
+    sh: list[int] = b.inode(S_REG, 4, 0x20 | 0x01 | 0x02 | 0x08)
+    p16(sh, 360, 36)
+    p16(sh, 362, 14)
+    cap: list[int] = [0x11, 0x20, 0xF5, 0xF2, 1, 0, 0, 0]
+    cap += xattr_entry(6, "capability", [1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    cap += [0, 0, 0, 0]
+    k = 0
+    while k < len(cap) and k < 56:
+        sh[4052 - 56 + k] = cap[k]
+        k += 1
+    k = 0
+    for ch8 in text("#!sh"):
+        sh[360 + 36 + 4 + k] = ch8
+        k += 1
+    b.node(16, 16, sh)
+    shd: list[int] = b.inode(S_REG, 0, 0)
+    bn: list[int] = b.inode(S_DIR, 4096, 0)
+    bnb: int = b.alloc()
+    b.wr(bnb, dent_block([".", "..", "sh"], [15, 4, 16], [2, 2, 1]))
+    b.set_addr(bn, 360, 0, bnb)
+    b.node(15, 15, bn)
+    bp: list[int] = b.inode(S_REG, 11, 0x02 | 0x08)
+    k = 0
+    for ch9 in text("ro.build=1\n"):
+        bp[364 + k] = ch9
+        k += 1
+    b.node(17, 17, bp)
+    sysd: list[int] = b.inode(S_DIR, 4096, 0x04)
+    mx: int = 922 * 4
+    nr: int = (mx * 8) // 153
+    bm: int = (nr + 7) // 8
+    rs: int = mx - (19 * nr + bm)
+    dentries(sysd, 364, nr, 364 + bm + rs, 364 + bm + rs + 11 * nr, [".", "..", "bin", "build.prop"], [4, 3, 15, 17], [2, 2, 2, 1])
+    b.node(4, 4, sysd)
+    # ---- root (ino 3)
+    root: list[int] = b.inode(S_DIR, 4096, 0)
+    names: list[str] = [".", "..", "system", "hello.txt", "hello2.txt", "big.bin", "link", "longlink", "dev0", "sec.txt", "a_name_longer_than_eight_chars.bin", "hole.bin", "fifo", "journal.txt", "stale.txt", "encdir", "compressed.bin", "far.txt", "h" + chr(233) + "llo.txt"]
+    inos: list[int] = [3, 3, 4, 5, 5, 6, 7, 24, 8, 9, 10, 11, 12, 13, 14, 22, 21, 500, 5]
+    types: list[int] = [2, 2, 2, 1, 1, 1, 7, 7, 3, 1, 1, 1, 5, 1, 1, 2, 1, 1, 1]
+    # "longlink" is ino 24 but the entry above links names to inos by position
+    rb: int = b.alloc()
+    b.wr(rb, dent_block(names, inos, types))
+    b.set_addr(root, 360, 0, rb)
+    b.node(3, 3, root)
+    b.node(1, 1, blank())
+    b.node(2, 2, blank())
+    b.finish()
+
+
+def pattern_ok(got: list[int], marker: int, n: int) -> bool:
+    exp: list[int] = pat(marker)
+    if len(got) != n:
+        return False
+    i: int = 0
+    while i < n:
+        if got[i] != exp[i]:
+            return False
+        i += 1
+    return True
+
+
+work: str = "E:\\github\\tigr_f2fs\\work\\t_f2fs"
+if fs.exists(work):
+    fs.remove_all(work)
+fs.create_dir_all(work)
+
+# ---------------------------------------------------------------- crc
+t.ok(f2fs_crc32([], 0, 0, 0xF2F52010) == 0xF2F52010, "crc of nothing is the seed")
+t.ok(f2fs_crc32([0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39], 0, 9, 0xFFFFFFFF) == (0xCBF43926 ^ 0xFFFFFFFF), "crc32 check value (no final inversion)")
+t.ok(f2fs_text(utf8("h" + chr(233) + "llo"), 0, 6) == "h" + chr(233) + "llo", "utf8 decode")
+t.ok(f2fs_text([0xC3], 0, 1) == "", "utf8 truncated sequence rejected")
+t.ok(f2fs_text([0xFF, 65], 0, 2) == "", "utf8 invalid byte rejected")
+
+# ---------------------------------------------------------------- small image
+img_path: str = fs.path_join(work, "small.img")
+build(img_path, False)
+t.ok(f2fs_is_image(img_path), "is_image")
+t.ok(not f2fs_is_image(fs.path_join(work, "nothing.img")), "is_image on a missing file")
+img: F2fsImage = f2fs_open(img_path)
+t.ok(img.volume_name == "TESTVOL", "volume name")
+t.ok(img.root_ino == 3 and img.node_ino == 1 and img.meta_ino == 2, "special inodes")
+t.ok(img.cp_ver == 7 and img.cp_pack == 2, "newest checkpoint pack chosen")
+t.ok(img.block_count == TOTAL_BLOCKS and img.blocks_per_seg == 512, "geometry")
+t.ok(img.uuid[0:2] == "ab" and img.uuid[30:32] == "cd", "uuid")
+t.ok(img.nat_blkaddr == NAT_BLK and img.main_blkaddr == MAIN_BLK, "layout addresses")
+
+hello: F2fsInode = f2fs_inode(img, 5)
+t.ok(f2fs_read_file(img, hello) == text("hello f2fs"), "inline data file")
+t.ok(hello.size == 10 and hello.uid == 1000 and hello.gid == 2000 and hello.mtime == 1700000000, "inode fields")
+t.ok(f2fs_read_data(img, hello, 6, 100) == text("f2fs"), "inline data range clamped")
+t.ok(f2fs_read_data(img, hello, 10, 5) == [], "read at EOF is empty")
+t.ok(f2fs_readlink(img, f2fs_inode(img, 7)) == "hello.txt", "inline symlink")
+t.ok(f2fs_readlink(img, f2fs_inode(img, 24)) == "/" + "a" * 299, "block symlink")
+rd: list[int] = f2fs_rdev(f2fs_inode(img, 8))
+t.ok(rd[0] == 5 and rd[1] == 1, "device numbers")
+
+big: F2fsInode = f2fs_inode(img, 6)
+t.ok(pattern_ok(f2fs_read_data(img, big, 0, 4096), 1, 4096), "direct block 0")
+t.ok(pattern_ok(f2fs_read_data(img, big, 4096 * 922, 4096), 5, 4096), "last direct block")
+t.ok(pattern_ok(f2fs_read_data(img, big, 4096 * 923, 4096), 6, 4096), "first block of direct node 0")
+t.ok(f2fs_read_data(img, big, 4096 * (923 + 1017), 4096) == pat(7)[0:3996], "last block of direct node 0 (file ends 100 bytes early)")
+t.ok(f2fs_block_addr(img, big, 1) + 1 == f2fs_block_addr(img, big, 2), "consecutive blocks")
+span: list[int] = f2fs_read_data(img, big, 4096 + 100, 4096 * 3 - 200)
+exp: list[int] = pat(2)[100:4096] + pat(3) + pat(4)[0:4096 - 100]
+t.ok(span == exp, "read across three consecutive blocks")
+t.ok(f2fs_read_data(img, big, 4096 * 4 + 5, 4096 * 10) == [0] * (4096 * 10), "hole reads as zeros")
+t.ok(f2fs_read_data(img, big, 4096 * 50 + 1, 70) == [0] * 70, "NEW_ADDR block reads as zeros")
+t.ok(len(f2fs_read_data(img, big, big.size - 50, 1000)) == 50, "read clamps to the file size")
+t.ok(big.size == 1941 * 4096 - 100, "big size")
+
+# directories, names and the tree
+root: F2fsInode = f2fs_inode(img, 3)
+ents: list[F2fsDirEntry] = f2fs_read_dir(img, root)
+nm: list[str] = []
+for de in ents:
+    nm.append(de.name)
+t.ok("hello.txt" in nm and "a_name_longer_than_eight_chars.bin" in nm and "h" + chr(233) + "llo.txt" in nm, "root dentries incl. long and UTF-8 names")
+t.ok("." not in nm and ".." not in nm, "dot entries skipped")
+t.ok(len(ents) == 17, "root entry count")
+t.ok(ents[2].hash_code == 12345 + 4, "dentry hash parsed")
+t.ok(f2fs_lookup(img, "/system/bin/sh") == 16, "lookup nested")
+t.ok(f2fs_lookup(img, "/") == 3, "lookup root")
+bad_lookup: bool = False
+try:
+    f2fs_lookup(img, "/system/nope")
+except ValueError:
+    bad_lookup = True
+t.ok(bad_lookup, "lookup of a missing name raises")
+sysd: F2fsInode = f2fs_inode(img, 4)
+sn: list[str] = []
+for de2 in f2fs_read_dir(img, sysd):
+    sn.append(de2.name)
+t.ok(sn == ["bin", "build.prop"], "inline dentry directory")
+
+# NAT journal and NAT bitmap
+t.ok(f2fs_read_file(img, f2fs_inode(img, 13)) == text("journal"), "inode found only in the NAT journal")
+t.ok(f2fs_read_file(img, f2fs_inode(img, 14)) == text("NEW"), "journal overrides a stale NAT block entry")
+t.ok(f2fs_read_file(img, f2fs_inode(img, 500)) == text("far data"), "NAT bitmap selects the second NAT copy")
+
+# xattrs
+xs: list[F2fsXattr] = f2fs_xattrs(img, f2fs_inode(img, 9))
+t.ok(len(xs) == 3, "three xattrs across inline area and xattr node")
+t.ok(xs[0].name == "security.selinux" and f2fs_selinux(img, f2fs_inode(img, 9)) == "u:object_r:system_file:s0", "selinux label")
+t.ok(xs[1].name == "user.bigattr" and len(xs[1].value) == 300 and xs[1].value[299] == (299 * 3) & 255, "xattr value crossing the inline/node boundary")
+t.ok(xs[2].name == "trusted.t" and xs[2].value == [7, 7, 7], "trusted xattr")
+shi: F2fsInode = f2fs_inode(img, 16)
+t.ok(shi.extra_isize == 36 and shi.addrs_n == 923 - 9 - 14, "extra attr and flexible inline xattr geometry")
+t.ok(f2fs_read_file(img, shi) == text("#!sh"), "inline data with extra attr")
+sx2: list[F2fsXattr] = f2fs_xattrs(img, shi)
+t.ok(len(sx2) == 1 and sx2[0].name == "security.capability" and len(sx2[0].value) == 20, "capability xattr")
+
+# the whole tree
+tree: list[F2fsEntry] = f2fs_walk(img)
+paths: list[str] = []
+for te in tree:
+    paths.append(te.path)
+t.ok(paths[0] == "" and "system/bin/sh" in paths and "system/build.prop" in paths, "walk reaches nested items")
+t.ok("encdir" in paths and "encdir/abc" not in paths, "encrypted directory is not entered")
+byp: dict[str, F2fsEntry] = {}
+for te2 in tree:
+    byp[te2.path] = te2
+t.ok(byp["link"].kind == "symlink" and byp["link"].target == "hello.txt", "walk symlink target")
+t.ok(byp["longlink"].target == "/" + "a" * 299, "walk long symlink")
+t.ok(byp["dev0"].kind == "chr" and byp["dev0"].rdevmajor == 5 and byp["dev0"].rdevminor == 1, "walk device")
+t.ok(byp["fifo"].kind == "fifo", "walk fifo")
+t.ok(byp["sec.txt"].selinux == "u:object_r:system_file:s0", "walk selinux")
+t.ok(byp["system/bin/sh"].caps[0:6] == "010000", "walk capabilities hex")
+t.ok(byp["compressed.bin"].compressed, "compressed flag reported")
+t.ok(byp["encdir"].encrypted, "encrypted flag reported")
+t.ok(byp["hello.txt"].mode == S_REG and byp["hello.txt"].uid == 1000 and byp["hello.txt"].size == 10, "walk attributes")
+t.ok(byp["system"].kind == "dir" and byp["hello2.txt"].ino == 5, "hard link shares the inode")
+refused: bool = False
+try:
+    f2fs_read_file(img, f2fs_inode(img, 21))
+except ValueError:
+    refused = True
+t.ok(refused, "compressed file read is refused")
+enc_names: list[str] = []
+for de3 in f2fs_read_dir(img, f2fs_inode(img, 22)):
+    enc_names.append(de3.name)
+t.ok(enc_names == ["enc-0102fa"], "encrypted directory names are hex")
+
+# ---------------------------------------------------------------- extraction
+out: str = fs.path_join(work, "out")
+n_items: int = f2fs_file_extract(img_path, out)
+t.ok(n_items == len(tree), "extract count")
+t.ok(fs.read_file(fs.path_join(out, "rootfs\\hello.txt")) == text("hello f2fs"), "extracted file")
+t.ok(fs.read_file(fs.path_join(out, "rootfs\\hello2.txt")) == text("hello f2fs"), "extracted hard link copy")
+t.ok(fs.read_file(fs.path_join(out, "rootfs\\system\\build.prop")) == text("ro.build=1\n"), "extracted nested file")
+t.ok(fs.file_size(fs.path_join(out, "rootfs\\big.bin")) == 1941 * 4096 - 100, "extracted big file size")
+t.ok(fs.read_range(fs.path_join(out, "rootfs\\big.bin"), 4096 * 922, 4096) == pat(5), "extracted big file content")
+t.ok(fs.is_dir(fs.path_join(out, "rootfs\\system\\bin")), "extracted directory")
+t.ok(not fs.exists(fs.path_join(out, "rootfs\\link")), "symlink only in manifest")
+mf: str = fs.read_text(fs.path_join(out, "f2fs.txt"))
+t.ok(mf.find("magic=f2fs\nvolume=TESTVOL\n") == 0, "manifest header")
+t.ok(mf.find("symlink\t41471\t1000\t2000\t1700000000\t9\t7\t1\t0\t0\tlink\thello.txt\t") >= 0, "manifest symlink line")
+t.ok(mf.find("u:object_r:system_file:s0") >= 0, "manifest selinux label")
+t.ok(mf.find("chr\t8630") >= 0 and mf.find("\t5\t1\tdev0\t") >= 0, "manifest device line")
+t.ok(mf.find("compressed\t") >= 0 and mf.find("encrypted\t") >= 0, "manifest marks compressed and encrypted items")
+t.ok(mf.find("dir\t16877\t1000\t2000\t1700000000\t4096\t3\t1\t0\t0\t.\t") >= 0, "manifest root line")
+
+# ---------------------------------------------------------------- deep block maps (sparse 8 GB file)
+deep_path: str = fs.path_join(work, "deep.img")
+build(deep_path, True)
+d: F2fsImage = f2fs_open(deep_path)
+dv: F2fsInode = f2fs_inode(d, 6)
+base_i: int = 923 + 2036
+t.ok(pattern_ok(f2fs_read_data(d, dv, 4096 * (923 + 1018), 4096), 8, 4096), "second direct node")
+t.ok(pattern_ok(f2fs_read_data(d, dv, 4096 * base_i, 4096), 9, 4096), "indirect node 0 -> direct node 0")
+t.ok(pattern_ok(f2fs_read_data(d, dv, 4096 * (base_i + 1018 + 5), 4096), 10, 4096), "indirect node 0 -> direct node 1")
+t.ok(pattern_ok(f2fs_read_data(d, dv, 4096 * (base_i + 1018 * 1018), 4096), 11, 4096), "indirect node 1")
+t.ok(pattern_ok(f2fs_read_data(d, dv, 4096 * (base_i + 2 * 1018 * 1018), 4096), 12, 4096), "double indirect first block")
+last_i: int = base_i + 2 * 1018 * 1018 + 1018 * 1018 + 2 * 1018 + 3
+tail: list[int] = f2fs_read_data(d, dv, 4096 * last_i, 4096)
+t.ok(len(tail) == 4096 - 100 and tail == pat(13)[0:4096 - 100], "double indirect [1][2][3], file ends 100 bytes early")
+t.ok(f2fs_read_data(d, dv, 4096 * (base_i + 5000), 64) == [0] * 64, "unmapped block deep in the file is a hole")
+
+# ---------------------------------------------------------------- bad data
+sb_bad: str = fs.path_join(work, "sb1bad.img")
+build(sb_bad, False)
+fs.write_range(sb_bad, 1024, [0, 0, 0, 0])
+t.ok(f2fs_open(sb_bad).sb_index == 1, "falls back to the second superblock")
+fs.write_range(sb_bad, 4096 + 1024, [0, 0, 0, 0])
+bad1: bool = False
+try:
+    f2fs_open(sb_bad)
+except ValueError:
+    bad1 = True
+t.ok(bad1, "no superblock raises")
+
+crc_bad: str = fs.path_join(work, "sbcrc.img")
+build(crc_bad, False)
+fs.write_range(crc_bad, 1024 + 48, [99])
+t.ok(f2fs_open(crc_bad).sb_index == 1, "superblock checksum mismatch falls back to the copy")
+
+cp_bad: str = fs.path_join(work, "cp2bad.img")
+build(cp_bad, False)
+fs.write_range(cp_bad, (CP_BLK + 512) * 4096 + 40, [1])
+c1: F2fsImage = f2fs_open(cp_bad)
+t.ok(c1.cp_ver == 5 and c1.cp_pack == 1, "damaged pack 2 falls back to pack 1")
+t.ok(f2fs_read_file(c1, f2fs_inode(c1, 14)) == text("OLD"), "pack 1 journal is used")
+nojournal: bool = False
+try:
+    f2fs_inode(c1, 13)
+except ValueError:
+    nojournal = True
+t.ok(nojournal, "inode only in pack 2's journal is missing under pack 1")
+fs.write_range(cp_bad, CP_BLK * 4096 + 40, [1])
+bad2: bool = False
+try:
+    f2fs_open(cp_bad)
+except ValueError:
+    bad2 = True
+t.ok(bad2, "no valid checkpoint raises")
+
+foot: str = fs.path_join(work, "footer.img")
+build(foot, False)
+junk: str = fs.path_join(work, "junk.img")
+fs.write_file(junk, [7] * 20000)
+bad3: bool = False
+try:
+    f2fs_open(junk)
+except ValueError:
+    bad3 = True
+t.ok(bad3, "garbage raises")
+tiny: str = fs.path_join(work, "tiny.img")
+fs.write_file(tiny, [1, 2, 3])
+bad4: bool = False
+try:
+    f2fs_open(tiny)
+except ValueError:
+    bad4 = True
+t.ok(bad4, "tiny file raises")
+trunc: str = fs.path_join(work, "trunc.img")
+fs.write_file(trunc, fs.read_range(img_path, 0, 300 * 4096))
+bad5: bool = False
+try:
+    f2fs_open(trunc)
+except ValueError:
+    bad5 = True
+t.ok(bad5, "truncated image raises")
+
+# a node whose footer does not match its id
+ft: str = fs.path_join(work, "footerbad.img")
+build(ft, False)
+fi: F2fsImage = f2fs_open(ft)
+node5: int = 0
+probe: F2fsImage = f2fs_open(ft)
+f2fs_inode(probe, 5)
+node5 = probe.nat_cache[5][1]
+fs.write_range(ft, node5 * 4096 + 4072, [200, 0, 0, 0])
+fi2: F2fsImage = f2fs_open(ft)
+bad6: bool = False
+try:
+    f2fs_inode(fi2, 5)
+except ValueError:
+    bad6 = True
+t.ok(bad6, "node footer mismatch raises")
+
+# an unsafe name in the image is refused by extraction
+evil: str = fs.path_join(work, "evil.img")
+build(evil, False)
+ev: F2fsImage = f2fs_open(evil)
+dba: int = f2fs_block_addr(ev, f2fs_inode(ev, 3), 0)
+fs.write_range(evil, dba * 4096 + 30 + 214 * 11 + 18 * 8, text("a:bc"))
+t.ok(f2fs_read_dir(f2fs_open(evil), f2fs_inode(f2fs_open(evil), 3))[10].name == "a:bc", "evil name is read as stored")
+bad7: bool = False
+try:
+    f2fs_file_extract(evil, fs.path_join(work, "evil_out"))
+except ValueError:
+    bad7 = True
+t.ok(bad7, "extraction refuses an unsafe name")
+fs.write_range(evil, dba * 4096 + 30 + 214 * 11 + 18 * 8, text("..\\x"))
+fs.remove_all(work)
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")
