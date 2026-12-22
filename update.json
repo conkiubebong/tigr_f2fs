@@ -1,0 +1,14 @@
+{
+  "name": "tigr_f2fs",
+  "description": "F2FS filesystem image reader and extractor, in pure Tigr.",
+  "summary": "",
+  "domain": "",
+  "use_when": "",
+  "keywords": [],
+  "latest": "",
+  "versions": {},
+  "imports": [
+    "f2fs"
+  ],
+  "verified_targets": []
+}
