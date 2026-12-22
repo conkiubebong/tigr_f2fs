@@ -10,14 +10,16 @@ $failed = 0
 Push-Location $out
 try {
     if ($Modules -eq '') {
-        & $Daomai install tigr_fs-0.2.2
-        & $Daomai install tigr_win32-0.2.2
-        if ($LASTEXITCODE -ne 0) { Write-Host 'FAILED installing dependencies'; $failed++ }
+        foreach ($m in 'tigr_fs','tigr_win32') {
+            & $Daomai install $m
+            if ($LASTEXITCODE -ne 0) { & $Daomai install ($m + '-0.2.2') }
+            if ($LASTEXITCODE -ne 0) { Write-Host ('FAILED installing ' + $m); $failed++ }
+        }
         $Modules = Join-Path $out 'modules'
     }
     if ($failed -eq 0) {
         $exe = Join-Path $out 'test_f2fs.exe'
-        & $Daomai build (Join-Path $PSScriptRoot 'test_f2fs.tg') --path $root --path (Join-Path $Modules 'tigr_fs') --path (Join-Path $Modules 'tigr_win32') --path (Join-Path $Modules 'tigr_posix') --target=windows -o $exe
+        & $Daomai build (Join-Path $PSScriptRoot 'test_f2fs.tg') --path $root --path (Join-Path $Modules 'tigr_fs') --path (Join-Path $Modules 'tigr_win32') --target=windows -o $exe
         if ($LASTEXITCODE -ne 0) { Write-Host 'FAILED test_f2fs (build)'; $failed++ }
         else {
             & $exe

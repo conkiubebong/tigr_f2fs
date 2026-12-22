@@ -584,7 +584,7 @@ def pattern_ok(got: list[int], marker: int, n: int) -> bool:
     return True
 
 
-work: str = "E:\\github\\tigr_f2fs\\work\\t_f2fs"
+work: str = fs.path_join(fs.temp_dir(), "tigr_f2fs_test_work")
 if fs.exists(work):
     fs.remove_all(work)
 fs.create_dir_all(work)
