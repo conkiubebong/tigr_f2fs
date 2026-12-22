@@ -18,12 +18,14 @@ try {
         $Modules = Join-Path $out 'modules'
     }
     if ($failed -eq 0) {
-        $exe = Join-Path $out 'test_f2fs.exe'
-        & $Daomai build (Join-Path $PSScriptRoot 'test_f2fs.tg') --path $root --path (Join-Path $Modules 'tigr_fs') --path (Join-Path $Modules 'tigr_win32') --target=windows -o $exe
-        if ($LASTEXITCODE -ne 0) { Write-Host 'FAILED test_f2fs (build)'; $failed++ }
-        else {
-            & $exe
-            if ($LASTEXITCODE -ne 0) { Write-Host "FAILED test_f2fs (exit $LASTEXITCODE)"; $failed++ }
+        foreach ($t in 'test_f2fs','test_writer') {
+            $exe = Join-Path $out ($t + '.exe')
+            & $Daomai build (Join-Path $PSScriptRoot ($t + '.tg')) --path $root --path (Join-Path $Modules 'tigr_fs') --path (Join-Path $Modules 'tigr_win32') --target=windows -o $exe
+            if ($LASTEXITCODE -ne 0) { Write-Host "FAILED $t (build)"; $failed++ }
+            else {
+                & $exe
+                if ($LASTEXITCODE -ne 0) { Write-Host "FAILED $t (exit $LASTEXITCODE)"; $failed++ }
+            }
         }
     }
 } finally { Pop-Location }

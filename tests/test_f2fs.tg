@@ -427,7 +427,7 @@ def build(path: str, full: bool) -> None:
     b.node(8, 8, dv)
     b.node(12, 12, b.inode(S_FIFO, 0, 0))
     # ---- ino 9: xattrs split between inline area and xattr node 20
-    comb: list[int] = [0x11, 0x20, 0xF5, 0xF2, 1, 0, 0, 0]
+    comb: list[int] = [0x11, 0x20, 0xF5, 0xF2, 1, 0, 0, 0] + [0] * 16
     comb += xattr_entry(6, "selinux", text("u:object_r:system_file:s0") + [0])
     bigval: list[int] = []
     k = 0
@@ -525,13 +525,13 @@ def build(path: str, full: bool) -> None:
     # ---- ino 4: system (inline dentry), 15: bin, 16: sh (extra attr + flexible xattr), 17 build.prop
     sh: list[int] = b.inode(S_REG, 4, 0x20 | 0x01 | 0x02 | 0x08)
     p16(sh, 360, 36)
-    p16(sh, 362, 14)
-    cap: list[int] = [0x11, 0x20, 0xF5, 0xF2, 1, 0, 0, 0]
+    p16(sh, 362, 20)
+    cap: list[int] = [0x11, 0x20, 0xF5, 0xF2, 1, 0, 0, 0] + [0] * 16
     cap += xattr_entry(6, "capability", [1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
     cap += [0, 0, 0, 0]
     k = 0
-    while k < len(cap) and k < 56:
-        sh[4052 - 56 + k] = cap[k]
+    while k < len(cap) and k < 80:
+        sh[4052 - 80 + k] = cap[k]
         k += 1
     k = 0
     for ch8 in text("#!sh"):
@@ -669,7 +669,7 @@ t.ok(xs[0].name == "security.selinux" and f2fs_selinux(img, f2fs_inode(img, 9)) 
 t.ok(xs[1].name == "user.bigattr" and len(xs[1].value) == 300 and xs[1].value[299] == (299 * 3) & 255, "xattr value crossing the inline/node boundary")
 t.ok(xs[2].name == "trusted.t" and xs[2].value == [7, 7, 7], "trusted xattr")
 shi: F2fsInode = f2fs_inode(img, 16)
-t.ok(shi.extra_isize == 36 and shi.addrs_n == 923 - 9 - 14, "extra attr and flexible inline xattr geometry")
+t.ok(shi.extra_isize == 36 and shi.addrs_n == 923 - 9 - 20, "extra attr and flexible inline xattr geometry")
 t.ok(f2fs_read_file(img, shi) == text("#!sh"), "inline data with extra attr")
 sx2: list[F2fsXattr] = f2fs_xattrs(img, shi)
 t.ok(len(sx2) == 1 and sx2[0].name == "security.capability" and len(sx2[0].value) == 20, "capability xattr")

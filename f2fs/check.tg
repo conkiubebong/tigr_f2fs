@@ -1,0 +1,1049 @@
+"""A structural checker for F2FS images (a small fsck, read only).
+
+`f2fs_check(path)` re-reads the image without the help of `f2fs.f2fs_open` and
+returns a list of problems (empty when the image is consistent):
+
+- superblock: both copies, checksum, magic, geometry (areas follow one another,
+  counts add up, everything fits in the file), feature flags;
+- checkpoint: both packs (CRC, header = footer, versions), the newer one is
+  used; bitmap sizes, current segments distinct and inside the main area,
+  block counts, compact summary (SIT journal);
+- NAT: every allocated node is reachable from the root, the NAT inode number
+  matches the node footer, nothing is allocated twice;
+- inodes: footer, checksum, extra attributes, inline flags, link counts,
+  `i_blocks`, sizes, block maps (direct / indirect / double indirect), node
+  offsets, xattr areas, directory entries (bitmap, hash, hash bucket placement,
+  type, ".", "..", parent);
+- SIT: valid maps and counts equal the blocks that are really in use; segment
+  type (data / node) matches the content; current segments;
+- SSA: owner node and offset of every block, node / data footer type, and the
+  summaries the checkpoint keeps for the current segments;
+- checkpoint counters: valid blocks, nodes, inodes, free segments.
+
+It checks the structure against the F2FS on-disk format; it cannot say that a
+Linux kernel mounts the image.
+"""
+
+import tigrfs_windows as fs
+from f2fs import f2fs_crc32, le16, le32, le64
+from f2fs.writer import f2fs_dentry_hash
+
+BLK: int = 4096
+BPS: int = 512
+KNOWN_FEATURES: int = 0x1 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000
+
+
+class _C:
+    path: str
+    errs: list[str]
+    nerr: int
+    limit: int
+    fsize: int
+    feature: int
+    sps: int
+    seg0: int
+    segcount: int
+    ckpt_segs: int
+    sit_segs: int
+    nat_segs: int
+    ssa_segs: int
+    main_segs: int
+    cp_blk: int
+    sit_blk: int
+    nat_blk: int
+    ssa_blk: int
+    main_blk: int
+    block_count: int
+    uuid: list[int]
+    seed: int
+    ver: int
+    cp_pack: int
+    cp: list[int]
+    nat_bitmap: list[int]
+    sit_bitmap: list[int]
+    segno: list[int]
+    blkoff: list[int]
+    nat: dict[int, list[int]]
+    owner: dict[int, int]
+    kind: dict[int, int]
+    nodes: dict[int, int]
+    visited: dict[int, bool]
+    refs: dict[int, int]
+    inodes: int
+    sizes: dict[int, int]
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.errs = []
+        self.nerr = 0
+        self.limit = 50
+        self.fsize = 0
+        self.feature = 0
+        self.sps = 1
+        self.seg0 = 0
+        self.segcount = 0
+        self.ckpt_segs = 0
+        self.sit_segs = 0
+        self.nat_segs = 0
+        self.ssa_segs = 0
+        self.main_segs = 0
+        self.cp_blk = 0
+        self.sit_blk = 0
+        self.nat_blk = 0
+        self.ssa_blk = 0
+        self.main_blk = 0
+        self.block_count = 0
+        self.uuid = []
+        self.seed = 0
+        self.ver = 0
+        self.cp_pack = 0
+        self.cp = []
+        self.nat_bitmap = []
+        self.sit_bitmap = []
+        self.segno = []
+        self.blkoff = []
+        self.nat = {}
+        self.owner = {}
+        self.kind = {}
+        self.nodes = {}
+        self.visited = {}
+        self.refs = {}
+        self.inodes = 0
+        self.sizes = {}
+
+
+def _err(c: _C, msg: str) -> None:
+    c.nerr += 1
+    if len(c.errs) < c.limit:
+        c.errs.append(msg)
+
+
+def _rd(c: _C, blk: int) -> list[int]:
+    if blk < 0 or (blk + 1) * BLK > c.fsize:
+        _err(c, "block " + str(blk) + " is outside the file")
+        return [0] * BLK
+    b: list[int] = fs.read_range(c.path, blk * BLK, BLK)
+    if len(b) != BLK:
+        _err(c, "block " + str(blk) + " is truncated")
+        return [0] * BLK
+    return b
+
+
+def _bit_msb(bm: list[int], i: int) -> bool:
+    return (bm[i >> 3] & (0x80 >> (i & 7))) != 0
+
+
+def _in_main(c: _C, addr: int) -> bool:
+    return addr >= c.main_blk and addr < c.main_blk + c.main_segs * BPS
+
+
+# ---------------------------------------------------------------- superblock and checkpoint
+
+def _check_sb(c: _C) -> bool:
+    b0: list[int] = _rd(c, 0)
+    b1: list[int] = _rd(c, 1)
+    o: int = 1024
+    good: bool = True
+    k: int = 0
+    while k < 2:
+        b: list[int] = b0
+        if k == 1:
+            b = b1
+        if le32(b, o) != 0xF2F52010:
+            _err(c, "superblock " + str(k) + ": bad magic")
+            good = False
+        elif (le32(b, o + 2180) & 0x800) != 0:
+            co: int = le32(b, o + 32)
+            if co != 3068:
+                _err(c, "superblock " + str(k) + ": checksum offset is " + str(co) + ", expected 3068")
+                good = False
+            elif f2fs_crc32(b, o, co, 0xF2F52010) != le32(b, o + co):
+                _err(c, "superblock " + str(k) + ": bad checksum")
+                good = False
+        k += 1
+    if not good:
+        return False
+    if b0[1024:4096] != b1[1024:4096]:
+        _err(c, "superblock copies differ")
+    if b0[0:1024] != [0] * 1024:
+        _err(c, "superblock block has data before offset 1024")
+    if le16(b0, o + 4) != 1:
+        _err(c, "major version is not 1")
+    if le32(b0, o + 8) != 9 or le32(b0, o + 12) != 3 or le32(b0, o + 16) != 12 or le32(b0, o + 20) != 9:
+        _err(c, "block / segment size fields are not 512/4096/512")
+    c.sps = le32(b0, o + 24)
+    if c.sps < 1:
+        _err(c, "segs_per_sec is 0")
+        return False
+    if le32(b0, o + 28) != 1:
+        _err(c, "secs_per_zone is not 1")
+    c.block_count = le64(b0, o + 36)
+    sections: int = le32(b0, o + 44)
+    c.segcount = le32(b0, o + 48)
+    c.ckpt_segs = le32(b0, o + 52)
+    c.sit_segs = le32(b0, o + 56)
+    c.nat_segs = le32(b0, o + 60)
+    c.ssa_segs = le32(b0, o + 64)
+    c.main_segs = le32(b0, o + 68)
+    c.seg0 = le32(b0, o + 72)
+    c.cp_blk = le32(b0, o + 76)
+    c.sit_blk = le32(b0, o + 80)
+    c.nat_blk = le32(b0, o + 84)
+    c.ssa_blk = le32(b0, o + 88)
+    c.main_blk = le32(b0, o + 92)
+    c.feature = le32(b0, o + 2180)
+    c.uuid = b0[o + 108:o + 124]
+    if le32(b0, o + 96) != 3 or le32(b0, o + 100) != 1 or le32(b0, o + 104) != 2:
+        _err(c, "root / node / meta inode numbers are not 3 / 1 / 2")
+    if c.cp_blk != c.seg0:
+        _err(c, "cp_blkaddr != segment0_blkaddr")
+    if c.ckpt_segs != 2:
+        _err(c, "segment_count_ckpt is " + str(c.ckpt_segs) + ", expected 2")
+    if c.sit_blk != c.cp_blk + c.ckpt_segs * BPS:
+        _err(c, "SIT does not follow the checkpoint area")
+    if c.nat_blk != c.sit_blk + c.sit_segs * BPS:
+        _err(c, "NAT does not follow the SIT area")
+    if c.ssa_blk != c.nat_blk + c.nat_segs * BPS:
+        _err(c, "SSA does not follow the NAT area")
+    if c.main_blk != c.ssa_blk + c.ssa_segs * BPS:
+        _err(c, "main area does not follow the SSA area")
+    if c.segcount != c.ckpt_segs + c.sit_segs + c.nat_segs + c.ssa_segs + c.main_segs:
+        _err(c, "segment_count is not the sum of the areas")
+    if sections * c.sps != c.main_segs:
+        _err(c, "section_count * segs_per_sec != segment_count_main")
+    if (c.ckpt_segs + c.sit_segs + c.nat_segs + c.ssa_segs) % c.sps != 0:
+        _err(c, "the metadata areas are not section aligned")
+    if c.sit_segs % 2 != 0 or c.nat_segs % 2 != 0:
+        _err(c, "SIT / NAT segment counts are odd (two copies expected)")
+    if c.seg0 + c.segcount * BPS > c.block_count:
+        _err(c, "segments run past block_count")
+    if c.block_count * BLK > c.fsize:
+        _err(c, "the file is shorter than block_count * 4096")
+    if c.ssa_segs * BPS < c.main_segs:
+        _err(c, "SSA is too small for the main area")
+    if (c.sit_segs // 2) * BPS * 55 < c.main_segs:
+        _err(c, "SIT is too small for the main area")
+    if (c.feature & ~KNOWN_FEATURES) != 0:
+        _err(c, "unknown feature bits 0x" + str(c.feature & ~KNOWN_FEATURES))
+    if (c.feature & 0x20) != 0 and (c.feature & 0x8) == 0:
+        _err(c, "inode_checksum needs extra_attr")
+    if (c.feature & 0x40) != 0 and (c.feature & 0x8) == 0:
+        _err(c, "flexible_inline_xattr needs extra_attr")
+    if c.main_segs < 9 * c.sps:
+        _err(c, "fewer than 9 sections")
+    c.seed = f2fs_crc32(c.uuid, 0, 16, 0xFFFFFFFF)
+    return True
+
+
+def _cp_pack(c: _C, base: int) -> list[int]:
+    """The header of the pack at `base` when valid, else []."""
+    h: list[int] = _rd(c, base)
+    co: int = le32(h, 164)
+    if co != 4092:
+        _err(c, "checkpoint at " + str(base) + ": checksum_offset is " + str(co))
+        return []
+    if f2fs_crc32(h, 0, co, 0xF2F52010) != le32(h, co):
+        _err(c, "checkpoint at " + str(base) + ": bad header checksum")
+        return []
+    total: int = le32(h, 136)
+    if total < 6 or total > BPS:
+        _err(c, "checkpoint at " + str(base) + ": bad pack size " + str(total))
+        return []
+    f: list[int] = _rd(c, base + total - 1)
+    if f != h:
+        _err(c, "checkpoint at " + str(base) + ": footer block differs from the header")
+        return []
+    return h
+
+
+def _check_cp(c: _C) -> bool:
+    h1: list[int] = _cp_pack(c, c.cp_blk)
+    h2: list[int] = _cp_pack(c, c.cp_blk + BPS)
+    if len(h1) == 0 and len(h2) == 0:
+        _err(c, "no valid checkpoint")
+        return False
+    h: list[int] = h1
+    c.cp_pack = 1
+    if len(h1) == 0 or (len(h2) > 0 and le64(h2, 0) > le64(h1, 0)):
+        h = h2
+        c.cp_pack = 2
+    c.cp = h
+    c.ver = le64(h, 0)
+    sit_bytes: int = (c.sit_segs // 2) * 64
+    nat_bytes: int = (c.nat_segs // 2) * 64
+    if le32(h, 156) != sit_bytes:
+        _err(c, "sit_ver_bitmap_bytesize is " + str(le32(h, 156)) + ", expected " + str(sit_bytes))
+    if le32(h, 160) != nat_bytes:
+        _err(c, "nat_ver_bitmap_bytesize is " + str(le32(h, 160)) + ", expected " + str(nat_bytes))
+    if 192 + sit_bytes + nat_bytes > 4092:
+        _err(c, "the bitmaps do not fit in the checkpoint block")
+        return False
+    c.sit_bitmap = h[192:192 + sit_bytes]
+    c.nat_bitmap = h[192 + sit_bytes:192 + sit_bytes + nat_bytes]
+    if le32(h, 140) != 1:
+        _err(c, "cp_pack_start_sum is not 1")
+    flags: int = le32(h, 132)
+    if (flags & 1) == 0:
+        _err(c, "checkpoint is not marked unmounted (CP_UMOUNT_FLAG)")
+    if (flags & 4) == 0:
+        _err(c, "checkpoint is not marked compact summary")
+    c.segno = []
+    c.blkoff = []
+    i: int = 0
+    while i < 3:
+        c.segno.append(le32(h, 84 + 4 * i))
+        c.blkoff.append(le16(h, 116 + 2 * i))
+        i += 1
+    i = 0
+    while i < 3:
+        c.segno.append(le32(h, 36 + 4 * i))
+        c.blkoff.append(le16(h, 68 + 2 * i))
+        i += 1
+    i = 0
+    while i < 6:
+        if c.segno[i] >= c.main_segs:
+            _err(c, "current segment " + str(i) + " is outside the main area")
+        if c.blkoff[i] >= BPS:
+            _err(c, "current segment " + str(i) + " has block offset " + str(c.blkoff[i]))
+        j: int = i + 1
+        while j < 6:
+            if c.segno[i] == c.segno[j]:
+                _err(c, "current segments " + str(i) + " and " + str(j) + " are the same segment")
+            if c.segno[i] // c.sps == c.segno[j] // c.sps:
+                _err(c, "current segments " + str(i) + " and " + str(j) + " share a section")
+            j += 1
+        i += 1
+    rsvd: int = le32(h, 24)
+    ovp: int = le32(h, 28)
+    if rsvd == 0 or ovp == 0 or ovp < rsvd:
+        _err(c, "bad reserved / overprovision segment counts " + str(rsvd) + " / " + str(ovp))
+    ub: int = le64(h, 8)
+    if ub > c.main_segs * BPS or ub != (c.main_segs - ovp) * BPS:
+        _err(c, "user_block_count " + str(ub) + " is not (main segments - overprovision) * 512")
+    if le64(h, 16) > ub:
+        _err(c, "valid_block_count " + str(le64(h, 16)) + " exceeds user_block_count " + str(ub))
+    sumpages: int = 1
+    vs: int = c.blkoff[0] + c.blkoff[1] + c.blkoff[2]
+    if vs > 439:
+        sumpages = 2
+        if vs - 439 > 584:
+            sumpages = 3
+    if le32(h, 136) < 1 + sumpages + 3 + 1:
+        _err(c, "checkpoint pack is too small for its summaries")
+    return True
+
+
+# ---------------------------------------------------------------- NAT
+
+def _read_nat(c: _C) -> None:
+    h: list[int] = c.cp
+    next_free: int = le32(h, 152)
+    nat_blocks: int = (next_free + 455 - 1) // 455
+    if next_free > (c.nat_segs // 2) * BPS * 455:
+        _err(c, "next_free_nid " + str(next_free) + " is beyond the NAT")
+        nat_blocks = (c.nat_segs // 2) * BPS
+    bo: int = 0
+    while bo < nat_blocks:
+        a: int = c.nat_blk + (bo // BPS) * 2 * BPS + bo % BPS
+        if bo < len(c.nat_bitmap) * 8 and _bit_msb(c.nat_bitmap, bo):
+            a += BPS
+        b: list[int] = _rd(c, a)
+        k: int = 0
+        while k < 455:
+            nid: int = bo * 455 + k
+            p: int = k * 9
+            ino: int = le32(b, p + 1)
+            addr: int = le32(b, p + 5)
+            if addr != 0:
+                c.nat[nid] = [ino, addr]
+            elif ino != 0 or b[p] != 0:
+                _err(c, "NAT entry " + str(nid) + " has an inode but no address")
+            k += 1
+        bo += 1
+    # the journal in the compact summary
+    pack: int = c.cp_blk + (c.cp_pack - 1) * BPS
+    sb: list[int] = _rd(c, pack + 1)
+    n: int = le16(sb, 0)
+    if n > 38:
+        _err(c, "NAT journal count " + str(n) + " is too large")
+        n = 38
+    i: int = 0
+    while i < n:
+        q: int = 2 + i * 13
+        c.nat[le32(sb, q)] = [le32(sb, q + 5), le32(sb, q + 9)]
+        i += 1
+    for nid2 in c.nat:
+        if nid2 > next_free:
+            _err(c, "NAT entry " + str(nid2) + " is beyond next_free_nid")
+    if 1 not in c.nat or c.nat[1][0] != 1 or 2 not in c.nat or c.nat[2][0] != 2:
+        _err(c, "NAT entries of the node and meta inodes are missing")
+
+
+# ---------------------------------------------------------------- nodes
+
+def _node(c: _C, nid: int) -> list[int]:
+    if nid not in c.nat:
+        _err(c, "node " + str(nid) + " is not in the NAT")
+        return []
+    addr: int = c.nat[nid][1]
+    if not _in_main(c, addr):
+        _err(c, "node " + str(nid) + " is at block " + str(addr) + ", outside the main area")
+        return []
+    b: list[int] = _rd(c, addr)
+    if le32(b, 4072) != nid:
+        _err(c, "node " + str(nid) + ": footer nid is " + str(le32(b, 4072)))
+        return []
+    return b
+
+
+def _reg(c: _C, addr: int, nid: int, ofs: int, is_node: bool, what: str) -> None:
+    if not _in_main(c, addr):
+        _err(c, what + ": block " + str(addr) + " is outside the main area")
+        return
+    if addr in c.owner:
+        _err(c, what + ": block " + str(addr) + " is used twice")
+        return
+    c.owner[addr] = nid | (ofs << 32)
+    if is_node:
+        c.kind[addr] = 1
+    else:
+        c.kind[addr] = 0
+
+
+def _flag_ofs(b: list[int]) -> int:
+    return le32(b, 4080) >> 7
+
+
+def _take_node(c: _C, nid: int, ino: int, ofs: int, cold: int, what: str) -> list[int]:
+    """Read node `nid` as a non-inode node of inode `ino` at node offset `ofs`."""
+    b: list[int] = _node(c, nid)
+    if len(b) == 0:
+        return b
+    if nid in c.nodes:
+        _err(c, what + ": node " + str(nid) + " is referenced twice")
+        return []
+    c.nodes[nid] = c.nat[nid][1]
+    _reg(c, c.nat[nid][1], nid, 0, True, what)
+    if le32(b, 4076) != ino:
+        _err(c, what + ": node " + str(nid) + " footer ino is " + str(le32(b, 4076)) + ", expected " + str(ino))
+    if _flag_ofs(b) != ofs:
+        _err(c, what + ": node " + str(nid) + " has node offset " + str(_flag_ofs(b)) + ", expected " + str(ofs))
+    if (le32(b, 4080) & 1) != cold:
+        _err(c, what + ": node " + str(nid) + " has a wrong cold bit")
+    if c.nat[nid][0] != ino:
+        _err(c, what + ": NAT ino of node " + str(nid) + " is " + str(c.nat[nid][0]) + ", expected " + str(ino))
+    return b
+
+
+def _dn_blocks(c: _C, dn: list[int], nid: int, ino: int, base: int, size_blocks: int, out: list[int], what: str) -> None:
+    """Collect [idx, addr, owner nid, ofs] of the data in direct node `dn`."""
+    k: int = 0
+    while k < 1018:
+        a: int = le32(dn, 4 * k)
+        if a != 0:
+            if base + k >= size_blocks:
+                _err(c, what + ": block " + str(base + k) + " is beyond the file size")
+            out.append(base + k)
+            out.append(a)
+            out.append(nid)
+            out.append(k)
+        k += 1
+
+
+def _collect(c: _C, b: list[int], ino: int, an: int, addr_off: int, size_blocks: int, is_dir: bool, what: str) -> list[int]:
+    """Walk the block map of inode block `b`. Returns [idx, addr, owner, ofs, ...]
+    and registers every node block it meets."""
+    out: list[int] = []
+    cold: int = 1
+    if is_dir:
+        cold = 0
+    k: int = 0
+    while k < an:
+        a: int = le32(b, addr_off + 4 * k)
+        if a != 0:
+            if k >= size_blocks:
+                _err(c, what + ": block " + str(k) + " is beyond the file size")
+            out.append(k)
+            out.append(a)
+            out.append(ino)
+            out.append(k)
+        k += 1
+    n0: int = le32(b, 4052)
+    n1: int = le32(b, 4056)
+    n2: int = le32(b, 4060)
+    n3: int = le32(b, 4064)
+    n4: int = le32(b, 4068)
+    if n0 != 0:
+        dn: list[int] = _take_node(c, n0, ino, 1, cold, what)
+        if len(dn) > 0:
+            _dn_blocks(c, dn, n0, ino, an, size_blocks, out, what)
+    if n1 != 0:
+        dn1: list[int] = _take_node(c, n1, ino, 2, cold, what)
+        if len(dn1) > 0:
+            _dn_blocks(c, dn1, n1, ino, an + 1018, size_blocks, out, what)
+    q: int = 0
+    while q < 2:
+        nn: int = n2
+        base0: int = an + 2 * 1018
+        ofs0: int = 3
+        if q == 1:
+            nn = n3
+            base0 = an + 1020 * 1018
+            ofs0 = 1022
+        if nn != 0:
+            ib: list[int] = _take_node(c, nn, ino, ofs0, cold, what)
+            if len(ib) > 0:
+                j: int = 0
+                while j < 1018:
+                    cn: int = le32(ib, 4 * j)
+                    if cn != 0:
+                        cb: list[int] = _take_node(c, cn, ino, ofs0 + 1 + j, cold, what)
+                        if len(cb) > 0:
+                            _dn_blocks(c, cb, cn, ino, base0 + j * 1018, size_blocks, out, what)
+                    j += 1
+        q += 1
+    if n4 != 0:
+        db: list[int] = _take_node(c, n4, ino, 2041, cold, what)
+        if len(db) > 0:
+            j2: int = 0
+            while j2 < 1018:
+                in1: int = le32(db, 4 * j2)
+                if in1 != 0:
+                    ib2: list[int] = _take_node(c, in1, ino, 2042 + j2 * 1019, cold, what)
+                    if len(ib2) > 0:
+                        j3: int = 0
+                        while j3 < 1018:
+                            cn2: int = le32(ib2, 4 * j3)
+                            if cn2 != 0:
+                                cb2: list[int] = _take_node(c, cn2, ino, 2043 + j2 * 1019 + j3, cold, what)
+                                if len(cb2) > 0:
+                                    _dn_blocks(c, cb2, cn2, ino, an + 1018 * (2038 + j2 * 1018 + j3), size_blocks, out, what)
+                            j3 += 1
+                j2 += 1
+    return out
+
+
+def _xattr_check(c: _C, buf: list[int], what: str) -> None:
+    if len(buf) < 28 or le32(buf, 0) != 0xF2F52011:
+        _err(c, what + ": bad xattr magic")
+        return
+    p: int = 24
+    while p + 4 <= len(buf):
+        if le32(buf, p) == 0:
+            return
+        nl: int = buf[p + 1]
+        vs: int = le16(buf, p + 2)
+        if nl == 0 and buf[p] != 2 and buf[p] != 3:
+            _err(c, what + ": xattr with an empty name")
+        if p + 4 + nl + vs > len(buf):
+            _err(c, what + ": xattr entry runs past its area")
+            return
+        p += (4 + nl + vs + 3) & 0xFFFFFFFC
+    _err(c, what + ": xattr list has no terminator")
+
+
+class _De:
+    name: list[int]
+    ino: int
+    ftype: int
+    hash: int
+    slot: int
+
+    def __init__(self) -> None:
+        self.name = []
+        self.ino = 0
+        self.ftype = 0
+        self.hash = 0
+        self.slot = 0
+
+
+def _dentries(c: _C, buf: list[int], bm: int, nr: int, dent_off: int, name_off: int, out: list[_De], what: str) -> None:
+    covered: list[int] = [0] * nr
+    i: int = 0
+    while i < nr:
+        if (buf[bm + (i >> 3)] & (1 << (i & 7))) == 0:
+            i += 1
+            continue
+        q: int = dent_off + i * 11
+        nlen: int = le16(buf, q + 8)
+        ino: int = le32(buf, q + 4)
+        if nlen == 0 or ino == 0:
+            _err(c, what + ": slot " + str(i) + " is in use but empty")
+            i += 1
+            continue
+        sl: int = (nlen + 7) // 8
+        if i + sl > nr:
+            _err(c, what + ": entry at slot " + str(i) + " runs past the block")
+            return
+        t: int = 0
+        while t < sl:
+            if (buf[bm + ((i + t) >> 3)] & (1 << ((i + t) & 7))) == 0:
+                _err(c, what + ": name slot " + str(i + t) + " is not marked in the bitmap")
+            covered[i + t] += 1
+            t += 1
+        d: _De = _De()
+        d.name = buf[name_off + i * 8:name_off + i * 8 + nlen]
+        d.ino = ino
+        d.ftype = buf[q + 10]
+        d.hash = le32(buf, q)
+        d.slot = i
+        if d.hash != f2fs_dentry_hash(d.name):
+            _err(c, what + ": entry at slot " + str(i) + " has a wrong hash")
+        out.append(d)
+        i += sl
+    i = 0
+    while i < nr:
+        if (buf[bm + (i >> 3)] & (1 << (i & 7))) != 0 and covered[i] != 1:
+            _err(c, what + ": slot " + str(i) + " is marked but covered " + str(covered[i]) + " times")
+        i += 1
+
+
+def _mode_ftype(mode: int) -> int:
+    m: int = mode & 0xF000
+    if m == 0x8000:
+        return 1
+    if m == 0x4000:
+        return 2
+    if m == 0x2000:
+        return 3
+    if m == 0x6000:
+        return 4
+    if m == 0x1000:
+        return 5
+    if m == 0xC000:
+        return 6
+    if m == 0xA000:
+        return 7
+    return 0
+
+
+def _check_dir(c: _C, nid: int, b: list[int], an: int, addr_off: int, blocks: list[int], depth: int, size: int, inline: int, what: str) -> list[_De]:
+    ents: list[_De] = []
+    if (inline & 4) != 0:
+        maxin: int = (an - 1) * 4
+        nr: int = (maxin * 8) // 153
+        bmz: int = (nr + 7) // 8
+        reserved: int = maxin - (19 * nr + bmz)
+        base: int = addr_off + 4
+        _dentries(c, b, base, nr, base + bmz + reserved, base + bmz + reserved + 11 * nr, ents, what + " (inline)")
+        if size != maxin:
+            _err(c, what + ": inline directory size is " + str(size) + ", expected " + str(maxin))
+        if (inline & 0x10) == 0:
+            _err(c, what + ": inline directory without the inline-dots flag")
+        if depth != 1:
+            _err(c, what + ": inline directory depth is " + str(depth))
+        if len(ents) < 2 or ents[0].name != [46] or ents[1].name != [46, 46] or ents[0].slot != 0 or ents[1].slot != 1:
+            _err(c, what + ": inline directory does not start with . and ..")
+        return ents
+    maxidx: int = 0
+    r: int = 0
+    while r < len(blocks):
+        idx: int = blocks[r]
+        addr: int = blocks[r + 1]
+        if idx > maxidx:
+            maxidx = idx
+        blk: list[int] = _rd(c, addr)
+        part: list[_De] = []
+        _dentries(c, blk, 0, 214, 30, 30 + 214 * 11, part, what + " block " + str(idx))
+        level: int = 0
+        start: int = 0
+        while start + 2 * (1 << level) <= idx:
+            start += 2 * (1 << level)
+            level += 1
+        bucket: int = (idx - start) // 2
+        if level >= depth:
+            _err(c, what + ": block " + str(idx) + " is at level " + str(level) + " but the depth is " + str(depth))
+        for d in part:
+            if idx == 0 and (d.slot == 0 or d.slot == 1):
+                pass
+            elif d.hash % (1 << level) != bucket:
+                _err(c, what + ": entry in block " + str(idx) + " is in the wrong hash bucket")
+        ents += part
+        r += 4
+    if len(blocks) == 0 or blocks[0] != 0:
+        _err(c, what + ": directory has no first block")
+    elif len(ents) < 2 or ents[0].name != [46] or ents[1].name != [46, 46] or ents[0].slot != 0 or ents[1].slot != 1:
+        _err(c, what + ": directory does not start with . and ..")
+    if size != (maxidx + 1) * BLK:
+        _err(c, what + ": directory size is " + str(size) + ", expected " + str((maxidx + 1) * BLK))
+    return ents
+
+
+class _Ino:
+    nid: int
+    mode: int
+    links: int
+    size: int
+    path: str
+    ents: list[_De]
+
+    def __init__(self) -> None:
+        self.nid = 0
+        self.mode = 0
+        self.links = 0
+        self.size = 0
+        self.path = ""
+        self.ents = []
+
+
+def _inode(c: _C, nid: int, parent: int, name: list[int], ftype: int, path: str, found: dict[int, _Ino]) -> None:
+    what: str = "inode " + str(nid) + " (" + path + ")"
+    b: list[int] = _node(c, nid)
+    if len(b) == 0:
+        return
+    c.nodes[nid] = c.nat[nid][1]
+    _reg(c, c.nat[nid][1], nid, 0, True, what)
+    iv: _Ino = _Ino()
+    iv.nid = nid
+    iv.path = path
+    found[nid] = iv
+    c.inodes += 1
+    mode: int = le16(b, 0)
+    iv.mode = mode
+    inline: int = b[3]
+    links: int = le32(b, 12)
+    size: int = le64(b, 16)
+    iv.links = links
+    iv.size = size
+    isdir: bool = (mode & 0xF000) == 0x4000
+    if le32(b, 4076) != nid:
+        _err(c, what + ": footer ino is " + str(le32(b, 4076)))
+    if _flag_ofs(b) != 0:
+        _err(c, what + ": inode node has node offset " + str(_flag_ofs(b)))
+    cold: int = 1
+    if isdir:
+        cold = 0
+    if (le32(b, 4080) & 1) != cold:
+        _err(c, what + ": wrong cold bit")
+    if _mode_ftype(mode) != ftype:
+        _err(c, what + ": mode 0x" + str(mode) + " does not match the directory entry type " + str(ftype))
+    if c.nat[nid][0] != nid:
+        _err(c, what + ": NAT ino is " + str(c.nat[nid][0]))
+    if le32(b, 84) != parent and (mode & 0xF000) == 0x4000:
+        _err(c, what + ": pino is " + str(le32(b, 84)) + ", expected " + str(parent))
+    nl: int = le32(b, 88)
+    if nl != len(name) or b[92:92 + nl] != name:
+        if not (nid == 3 and nl == 0):
+            _err(c, what + ": stored name does not match the directory entry")
+    if (c.feature & 0x20) != 0:
+        sd: list[int] = [nid & 255, (nid >> 8) & 255, (nid >> 16) & 255, (nid >> 24) & 255, 0, 0, 0, 0]
+        cs: int = f2fs_crc32(sd, 0, 4, c.seed)
+        cs = f2fs_crc32(sd, 4, 4, cs)
+        cs = f2fs_crc32(b, 0, 368, cs)
+        cs = f2fs_crc32(sd, 4, 4, cs)
+        cs = f2fs_crc32(b, 372, BLK - 372, cs)
+        if cs != le32(b, 368):
+            _err(c, what + ": bad inode checksum")
+    extra: int = 0
+    if (inline & 0x20) != 0:
+        extra = le16(b, 360)
+        if extra < 12 or extra > 36 or extra % 4 != 0:
+            _err(c, what + ": bad extra_isize " + str(extra))
+            return
+    elif (c.feature & 0x8) != 0:
+        _err(c, what + ": extra_attr feature without the inode flag")
+    words: int = 0
+    if (inline & 1) != 0:
+        words = 50
+        if extra > 0 and (c.feature & 0x40) != 0:
+            words = le16(b, 362)
+        if words < 2 or words > 200:
+            _err(c, what + ": bad inline xattr size " + str(words))
+            return
+    elif extra > 0 and (c.feature & 0x40) != 0 and le16(b, 362) != 0:
+        _err(c, what + ": inline_xattr_size set without the inline xattr flag")
+    an: int = 923 - extra // 4 - words
+    ao: int = 360 + extra
+    sb: int = (size + BLK - 1) // BLK
+    nblk: int = 0
+    nodes0: int = len(c.nodes)
+    blocks: list[int] = []
+    if (inline & 2) != 0:
+        if (mode & 0xF000) != 0x8000 and (mode & 0xF000) != 0xA000:
+            _err(c, what + ": inline data on a non-file")
+        if size > (an - 1) * 4:
+            _err(c, what + ": inline data size " + str(size) + " is too large")
+        if size > 0 and (inline & 8) == 0:
+            _err(c, what + ": inline data without the data-exist flag")
+        k: int = 0
+        while k < 5:
+            if le32(b, 4052 + 4 * k) != 0:
+                _err(c, what + ": inline data inode has node ids")
+            k += 1
+    elif (inline & 4) != 0:
+        if not isdir:
+            _err(c, what + ": inline dentry on a non-directory")
+    elif (mode & 0xF000) == 0x2000 or (mode & 0xF000) == 0x6000:
+        if size != 0:
+            _err(c, what + ": device node with a size")
+    else:
+        blocks = _collect(c, b, nid, an, ao, sb, isdir, what)
+        r: int = 0
+        while r < len(blocks):
+            _reg(c, blocks[r + 1], blocks[r + 2], blocks[r + 3], False, what)
+            nblk += 1
+            r += 4
+    if (inline & 4) != 0 and isdir:
+        pass
+    # xattr
+    xn: int = le32(b, 76)
+    xbuf: list[int] = []
+    if words > 0:
+        xbuf = b[4052 - 4 * words:4052]
+    if xn != 0:
+        xb: list[int] = _take_node(c, xn, nid, 0x1FFFFFF, cold, what + " xattr")
+        if len(xb) > 0:
+            xbuf += xb[0:4072]
+    if len(xbuf) > 0 and (xn != 0 or words > 0):
+        if le32(xbuf, 0) != 0:
+            _xattr_check(c, xbuf, what)
+        elif xn != 0:
+            _err(c, what + ": xattr node without xattrs")
+    # i_blocks
+    nn: int = len(c.nodes) - nodes0
+    if le64(b, 24) != 1 + nblk + nn:
+        _err(c, what + ": i_blocks is " + str(le64(b, 24)) + ", expected " + str(1 + nblk + nn))
+    # kind specific
+    if isdir:
+        if (inline & 4) != 0:
+            iv.ents = _check_dir(c, nid, b, an, ao, [], le32(b, 72), size, inline, what)
+        else:
+            iv.ents = _check_dir(c, nid, b, an, ao, blocks, le32(b, 72), size, inline, what)
+    elif (mode & 0xF000) == 0xA000:
+        if size == 0 or size >= BLK:
+            _err(c, what + ": symlink with size " + str(size))
+    c.sizes[nid] = size
+
+
+def _walk(c: _C) -> None:
+    found: dict[int, _Ino] = {}
+    refs: dict[int, int] = {}
+    parent_of: dict[int, int] = {}
+    _inode(c, 3, 3, [], 2, "", found)
+    order: list[int] = [3]
+    qi: int = 0
+    while qi < len(order):
+        nid: int = order[qi]
+        qi += 1
+        if nid not in found:
+            continue
+        iv: _Ino = found[nid]
+        if (iv.mode & 0xF000) != 0x4000:
+            continue
+        subdirs: int = 0
+        seen_names: dict[str, bool] = {}
+        for d in iv.ents:
+            if d.name == [46]:
+                if d.ino != nid:
+                    _err(c, "dir " + str(nid) + ": '.' points to " + str(d.ino))
+                continue
+            if d.name == [46, 46]:
+                pn: int = 3
+                if nid in parent_of:
+                    pn = parent_of[nid]
+                if d.ino != pn:
+                    _err(c, "dir " + str(nid) + ": '..' points to " + str(d.ino) + ", expected " + str(pn))
+                continue
+            key: str = ""
+            for ch in d.name:
+                key += chr(ch)
+            if key in seen_names:
+                _err(c, "dir " + str(nid) + ": duplicate name")
+            seen_names[key] = True
+            if d.ino in refs:
+                refs[d.ino] += 1
+            else:
+                refs[d.ino] = 1
+            if d.ftype == 2:
+                subdirs += 1
+            if d.ino not in found and d.ino not in c.visited:
+                c.visited[d.ino] = True
+                parent_of[d.ino] = nid
+                _inode(c, d.ino, nid, d.name, d.ftype, iv.path + "/" + key, found)
+                order.append(d.ino)
+            elif d.ino in found:
+                if (found[d.ino].mode & 0xF000) == 0x4000:
+                    _err(c, "directory " + str(d.ino) + " is linked twice")
+                if _mode_ftype(found[d.ino].mode) != d.ftype:
+                    _err(c, "dir " + str(nid) + ": entry type does not match inode " + str(d.ino))
+        if iv.links != 2 + subdirs:
+            _err(c, "dir " + str(nid) + ": link count " + str(iv.links) + ", expected " + str(2 + subdirs))
+    for ino in found:
+        v: _Ino = found[ino]
+        if (v.mode & 0xF000) != 0x4000 and ino in refs and v.links != refs[ino]:
+            _err(c, "inode " + str(ino) + ": link count " + str(v.links) + ", expected " + str(refs[ino]))
+    for nid3 in c.nat:
+        if nid3 > 2 and nid3 not in c.nodes:
+            _err(c, "NAT entry " + str(nid3) + " is not reachable from the root")
+    c.refs = refs
+
+
+# ---------------------------------------------------------------- SIT / SSA
+
+def _check_sit(c: _C) -> None:
+    h: list[int] = c.cp
+    # expected valid blocks per segment from the walk
+    seg_bits: dict[int, list[int]] = {}
+    seg_kind: dict[int, int] = {}
+    for addr in c.owner:
+        rel: int = addr - c.main_blk
+        sg: int = rel // BPS
+        if sg not in seg_bits:
+            seg_bits[sg] = [0] * BPS
+            seg_kind[sg] = c.kind[addr]
+        seg_bits[sg][rel % BPS] = 1
+        if seg_kind[sg] != c.kind[addr]:
+            _err(c, "segment " + str(sg) + " mixes node and data blocks")
+    used: int = 0
+    total_valid: int = 0
+    sg2: int = 0
+    while sg2 < c.main_segs:
+        sblk: int = c.sit_blk + sg2 // 55
+        if (sg2 // 55) < len(c.sit_bitmap) * 8 and _bit_msb(c.sit_bitmap, sg2 // 55):
+            sblk += (c.sit_segs // 2) * BPS
+        sb: list[int] = _rd(c, sblk)
+        o: int = (sg2 % 55) * 74
+        vb: int = le16(sb, o)
+        stype: int = vb >> 10
+        cnt: int = vb & 1023
+        vm: list[int] = sb[o + 2:o + 66]
+        pop: int = 0
+        i: int = 0
+        while i < BPS:
+            on: bool = (vm[i >> 3] & (0x80 >> (i & 7))) != 0
+            if on:
+                pop += 1
+            exp: bool = sg2 in seg_bits and seg_bits[sg2][i] == 1
+            if on != exp:
+                _err(c, "segment " + str(sg2) + " block " + str(i) + ": SIT valid map says " + str(on) + ", the file system uses it: " + str(exp))
+                break
+            i += 1
+        if pop != cnt:
+            _err(c, "segment " + str(sg2) + ": SIT count " + str(cnt) + " != bits " + str(pop))
+        if stype > 5:
+            _err(c, "segment " + str(sg2) + ": bad type " + str(stype))
+        if cnt > 0:
+            if sg2 in seg_kind:
+                is_node: bool = stype >= 3
+                if (seg_kind[sg2] == 1) != is_node:
+                    _err(c, "segment " + str(sg2) + ": SIT type " + str(stype) + " does not match its content")
+        total_valid += cnt
+        cur: int = -1
+        j: int = 0
+        while j < 6:
+            if c.segno[j] == sg2:
+                cur = j
+            j += 1
+        if cur >= 0:
+            if stype != cur:
+                _err(c, "current segment " + str(cur) + " has SIT type " + str(stype))
+            if cnt != c.blkoff[cur]:
+                _err(c, "current segment " + str(cur) + " has " + str(cnt) + " valid blocks, block offset " + str(c.blkoff[cur]))
+            k: int = c.blkoff[cur]
+            while k < BPS:
+                if (vm[k >> 3] & (0x80 >> (k & 7))) != 0:
+                    _err(c, "current segment " + str(cur) + " has a valid block after its write pointer")
+                    break
+                k += 1
+        if cnt > 0 or cur >= 0:
+            used += 1
+        sg2 += 1
+    if total_valid != len(c.owner):
+        _err(c, "SIT counts " + str(total_valid) + " valid blocks, the file system uses " + str(len(c.owner)))
+    if le64(h, 16) != len(c.owner):
+        _err(c, "checkpoint valid_block_count " + str(le64(h, 16)) + " != blocks in use " + str(len(c.owner)))
+    if le32(h, 144) != len(c.nodes):
+        _err(c, "checkpoint valid_node_count " + str(le32(h, 144)) + " != nodes " + str(len(c.nodes)))
+    if le32(h, 148) != c.inodes:
+        _err(c, "checkpoint valid_inode_count " + str(le32(h, 148)) + " != inodes " + str(c.inodes))
+    if le32(h, 32) != c.main_segs - used:
+        _err(c, "checkpoint free_segment_count " + str(le32(h, 32)) + " != " + str(c.main_segs - used))
+    # SSA
+    for sg3 in seg_bits:
+        ssa: list[int] = _rd(c, c.ssa_blk + sg3)
+        node_seg: bool = seg_kind[sg3] == 1
+        ft: int = ssa[4091]
+        if (ft == 1) != node_seg:
+            _err(c, "segment " + str(sg3) + ": SSA footer type " + str(ft) + " does not match")
+        i2: int = 0
+        while i2 < BPS:
+            addr2: int = c.main_blk + sg3 * BPS + i2
+            if seg_bits[sg3][i2] == 1:
+                q: int = 7 * i2
+                got: int = le32(ssa, q) | (le16(ssa, q + 5) << 32)
+                if got != c.owner[addr2]:
+                    _err(c, "segment " + str(sg3) + " block " + str(i2) + ": SSA owner/offset 0x" + str(got) + " != expected 0x" + str(c.owner[addr2]))
+                    break
+            i2 += 1
+    # checkpoint summaries of the current segments (data: compact block, node: last blocks)
+    t: int = 0
+    pack: int = c.cp_blk + (c.cp_pack - 1) * BPS
+    total: int = le32(h, 136)
+    cs: list[int] = _rd(c, pack + 1)
+    cs2: list[int] = _rd(c, pack + 2)
+    cs3: list[int] = _rd(c, pack + 3)
+    comp: list[int] = cs + cs2 + cs3
+    if le16(comp, 507) != 6:
+        _err(c, "SIT journal does not hold the six current segments")
+    else:
+        t = 0
+        while t < 6:
+            eo: int = 509 + 78 * t
+            sgj: int = le32(comp, eo)
+            if sgj != c.segno[t]:
+                _err(c, "SIT journal entry " + str(t) + " is segment " + str(sgj))
+            vbj: int = le16(comp, eo + 4)
+            if (vbj >> 10) != t or (vbj & 1023) != c.blkoff[t]:
+                _err(c, "SIT journal entry " + str(t) + " has type/count " + str(vbj >> 10) + "/" + str(vbj & 1023))
+            t += 1
+    page: int = 0
+    written: int = 1014
+    t = 0
+    while t < 3:
+        j2: int = 0
+        ssa2: list[int] = _rd(c, c.ssa_blk + c.segno[t])
+        while j2 < c.blkoff[t]:
+            q2: int = page * BLK + written
+            if comp[q2:q2 + 7] != ssa2[7 * j2:7 * j2 + 7]:
+                _err(c, "compact summary of log " + str(t) + " entry " + str(j2) + " differs from the SSA")
+                break
+            written += 7
+            if written + 7 > BLK - 5:
+                page += 1
+                written = 0
+            j2 += 1
+        t += 1
+    t = 3
+    while t < 6:
+        nb: list[int] = _rd(c, pack + total - 7 + t)
+        ssa3: list[int] = _rd(c, c.ssa_blk + c.segno[t])
+        if nb[0:3584] != ssa3[0:3584] and c.blkoff[t] > 0:
+            if nb[0:7 * c.blkoff[t]] != ssa3[0:7 * c.blkoff[t]]:
+                _err(c, "node summary of log " + str(t) + " differs from the SSA")
+        if nb[BLK - 5] != 1:
+            _err(c, "node summary of log " + str(t) + " has the wrong footer type")
+        t += 1
+
+
+def f2fs_check(path: str, limit: int = 50) -> list[str]:
+    """Check the image file `path`. Returns the problems found (at most
+    `limit` messages; the last one says how many more there were)."""
+    c: _C = _C()
+    c.path = path
+    c.limit = limit
+    c.fsize = fs.file_size(path)
+    if c.fsize < 3 * BLK:
+        return ["image is too small"]
+    if not _check_sb(c):
+        return c.errs
+    if not _check_cp(c):
+        return c.errs
+    _read_nat(c)
+    if 3 not in c.nat:
+        _err(c, "the root inode is not in the NAT")
+        return c.errs
+    _walk(c)
+    _check_sit(c)
+    if c.nerr > len(c.errs):
+        c.errs.append("... and " + str(c.nerr - len(c.errs)) + " more problems")
+    return c.errs

@@ -1,9 +1,9 @@
 {
   "name": "tigr_f2fs",
-  "description": "F2FS filesystem image reader and extractor, in pure Tigr.",
-  "summary": "Read an F2FS image (Android userdata) block by block: superblock, checkpoint, NAT, inodes, inline data and dentries, xattrs; list the tree and extract files with a manifest (mode, uid, gid, symlinks, SELinux labels).",
+  "description": "F2FS filesystem image reader, extractor, writer (pack a folder into an image) and checker, in pure Tigr.",
+  "summary": "Read, extract, build and check F2FS images (Android userdata) in pure Tigr: superblock, checkpoint, SIT/NAT/SSA, inodes, inline data and dentries, xattrs; pack a folder with a manifest (mode, uid, gid, symlinks, SELinux labels) into an image; structural fsck-like check. Linux mount of written images not yet verified.",
   "domain": "android-device",
-  "use_when": "Inspect or unpack an F2FS userdata/data partition image without WSL or f2fs-tools; pair with tigr_sparse_img for sparse images. Read only.",
+  "use_when": "Inspect, unpack or repack an F2FS userdata/data partition image without WSL or f2fs-tools; pair with tigr_sparse_img for sparse images.",
   "keywords": [
     "f2fs",
     "filesystem",
@@ -14,7 +14,11 @@
     "rom",
     "inode",
     "xattr",
-    "selinux"
+    "selinux",
+    "writer",
+    "mkfs",
+    "pack",
+    "fsck"
   ],
   "latest": "v0.1.0",
   "versions": {

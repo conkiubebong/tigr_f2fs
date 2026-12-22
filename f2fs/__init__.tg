@@ -7,10 +7,11 @@ valid one wins), the NAT (node address table, with the NAT journal of the
 checkpoint), node blocks (inode, direct, indirect and double indirect nodes),
 inline data, inline dentries, dentry blocks and extended attributes.
 
-Read only. Not supported: writing, encrypted contents, compressed files,
+This module reads. `f2fs.writer` / `f2fs.files.f2fs_file_pack` build an image,
+`f2fs.check` checks one. Not supported: encrypted contents, compressed files,
 multi device images (only the first device is read), the casefold hash.
 
-Windows build: uses `tigrfs_windows`. `f2fs.files` extracts a folder.
+Windows build: uses `tigrfs_windows`. `f2fs.files` extracts a folder and packs one.
 """
 
 import tigrfs_windows as fs
@@ -20,6 +21,7 @@ F2FS_SUPER_OFFSET: int = 1024
 F2FS_BLKSIZE: int = 4096
 F2FS_CP_SEED: int = 0xF2F52010
 XATTR_MAGIC: int = 0xF2F52011
+XATTR_HEADER: int = 24
 
 FEATURE_ENCRYPT: int = 0x1
 FEATURE_EXTRA_ATTR: int = 0x8
@@ -74,21 +76,34 @@ def le64(d: list[int], o: int) -> int:
     return le32(d, o) | (le32(d, o + 4) << 32)
 
 
+def _crc_table() -> list[int]:
+    t: list[int] = []
+    i: int = 0
+    while i < 256:
+        c: int = i
+        k: int = 0
+        while k < 8:
+            if (c & 1) != 0:
+                c = (c >> 1) ^ 0xEDB88320
+            else:
+                c = c >> 1
+            k += 1
+        t.append(c)
+        i += 1
+    return t
+
+
+CRC_TABLE: list[int] = _crc_table()
+
+
 def f2fs_crc32(d: list[int], start: int, n: int, seed: int = 0xF2F52010) -> int:
     """The checksum F2FS stores: CRC-32 (reflected polynomial 0xEDB88320) with
-    the given seed and no final inversion."""
+    the given seed and no final inversion (table driven)."""
     crc: int = seed & 0xFFFFFFFF
     i: int = start
     end: int = start + n
     while i < end:
-        crc = crc ^ d[i]
-        k: int = 0
-        while k < 8:
-            if (crc & 1) != 0:
-                crc = (crc >> 1) ^ 0xEDB88320
-            else:
-                crc = crc >> 1
-            k += 1
+        crc = CRC_TABLE[(crc ^ d[i]) & 255] ^ (crc >> 8)
         i += 1
     return crc
 
@@ -950,11 +965,11 @@ def f2fs_xattrs(img: F2fsImage, v: F2fsInode) -> list[F2fsXattr]:
         xb: list[int] = _node(img, v.xattr_nid)
         buf += xb[0:NODE_FOOTER_OFF]
     out: list[F2fsXattr] = []
-    if len(buf) < 12:
+    if len(buf) < XATTR_HEADER + 4:
         return out
     if le32(buf, 0) != XATTR_MAGIC:
         return out
-    p: int = 8
+    p: int = XATTR_HEADER
     while p + 4 <= len(buf):
         if le32(buf, p) == 0:
             break

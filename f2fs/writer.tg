@@ -1,0 +1,1867 @@
+"""Build an F2FS image from a list of entries (pure Tigr, written from the F2FS on-disk format).
+
+The image is what `mkfs.f2fs` + `sload.f2fs` would make for a fresh partition:
+4096 byte blocks, 512 blocks per segment, one device, no compression, no
+encryption, no casefold, no quota files, no lost+found. Superblock features
+set: extra_attr (0x8), flexible_inline_xattr (0x40), inode_checksum (0x20),
+inode_crtime (0x100) and sb_checksum (0x800), so `feature` = 0x968. Inline data
+and inline dentries are used when the content fits; extra attribute size is 24
+bytes; an inode with extended attributes has a 50 word inline xattr area, and
+a xattr node block when the attributes do not fit.
+
+Layout (like mkfs.f2fs): segment0 follows a 2 MiB zone with the two superblock
+copies; then the checkpoint (2 segments, one pack each), SIT (2 copies), NAT
+(2 copies, interleaved by segment), SSA and the main area. The six logs
+(hot/warm/cold data and node) each fill their own sections; the six current
+segments, their summaries (compact data summary in the checkpoint) and the SIT
+journal are written like the kernel keeps them after an unmount.
+
+Flow: `f2fs_plan(entries, params, data)` decides every inode, node and block and
+the size of the image (the files are read once to find holes);
+`f2fs_write_image(plan, data, sink)` streams metadata and file contents to an
+`ImageSink`. `f2fs_build` does both in memory (small images and tests).
+
+Linux mount compatibility is NOT verified on a real kernel (no f2fs tools or
+kernel were available): see the README. Use `f2fs.check.f2fs_check` to verify
+the structure.
+"""
+
+from f2fs import F2fsXattr, f2fs_crc32
+from f2fs import S_IFDIR, S_IFREG, S_IFLNK, S_IFCHR, S_IFBLK, S_IFIFO, S_IFSOCK
+
+PIECE: int = 1048576
+BLK: int = 4096
+BPS: int = 512
+NAT_PER_BLK: int = 455
+SIT_PER_BLK: int = 55
+ADDRS_PER_DN: int = 1018
+INODE_ADDRS: int = 917
+XATTR_INLINE_WORDS: int = 50
+XATTR_NODE_BYTES: int = 4072
+CP_VER: int = 2
+FEATURE_WRITTEN: int = 0x8 | 0x20 | 0x40 | 0x100 | 0x800
+LOG_HOT_DATA: int = 0
+LOG_WARM_DATA: int = 1
+LOG_COLD_DATA: int = 2
+LOG_HOT_NODE: int = 3
+LOG_WARM_NODE: int = 4
+LOG_COLD_NODE: int = 5
+M32: int = 0xFFFFFFFF
+
+
+class DataSource:
+    """Gives the content of regular files by path. Subclasses override `read`."""
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        return []
+
+    def data_runs(self, path: str, size: int) -> list[int]:
+        """Optional hint for big sparse files: the logical block runs
+        [start, count, ...] (ascending) that may hold data, or [-1] when
+        unknown (then the file is read once to find all-zero blocks)."""
+        return [-1]
+
+
+class MemData(DataSource):
+    """File contents held in memory."""
+    index: dict[str, int]
+    blobs: list[list[int]]
+
+    def __init__(self) -> None:
+        self.index = {}
+        self.blobs = []
+
+    def add(self, path: str, data: list[int]) -> None:
+        self.index[path] = len(self.blobs)
+        self.blobs.append(data)
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        if path not in self.index:
+            raise ValueError("f2fs: no data for " + path)
+        b: list[int] = self.blobs[self.index[path]]
+        end: int = off + n
+        if end > len(b):
+            end = len(b)
+        if off >= end:
+            return []
+        return b[off:end]
+
+
+class ImageSink:
+    """Receives the image bytes. Subclasses override both methods."""
+
+    def write(self, off: int, data: list[int]) -> None:
+        pass
+
+    def finish(self, total: int) -> None:
+        pass
+
+
+class MemSink(ImageSink):
+    """Collects the image in memory (gaps are zeros)."""
+    data: list[int]
+
+    def __init__(self) -> None:
+        self.data = []
+
+    def write(self, off: int, data: list[int]) -> None:
+        end: int = off + len(data)
+        if end > len(self.data):
+            self.data.extend([0] * (end - len(self.data)))
+        self.data[off:end] = data
+
+    def finish(self, total: int) -> None:
+        if len(self.data) < total:
+            self.data.extend([0] * (total - len(self.data)))
+
+
+class F2fsSpec:
+    """One item of the tree. `path` uses `/` and `.` is the root; `mode` holds
+    the permission bits (07777; type bits are ignored); `kind` is file, dir,
+    symlink, chr, blk, fifo or sock. `size` is the length of a regular file.
+    `selinux` is the label (stored NUL terminated as security.selinux), `caps`
+    the hex of security.capability, `xattrs` any other attribute (user.,
+    trusted., security.). `link_of` names the first path of a hard link."""
+    path: str
+    kind: str
+    mode: int
+    uid: int
+    gid: int
+    mtime: int
+    size: int
+    ino: int
+    nlink: int
+    target: str
+    selinux: str
+    caps: str
+    rdev_major: int
+    rdev_minor: int
+    link_of: str
+    xattrs: list[F2fsXattr]
+
+    def __init__(self) -> None:
+        self.path = ""
+        self.kind = "file"
+        self.mode = 420
+        self.uid = 0
+        self.gid = 0
+        self.mtime = 0
+        self.size = 0
+        self.ino = 0
+        self.nlink = 1
+        self.target = ""
+        self.selinux = ""
+        self.caps = ""
+        self.rdev_major = 0
+        self.rdev_minor = 0
+        self.link_of = ""
+        self.xattrs = []
+
+
+class F2fsParams:
+    """Options. `total_bytes` fixes the image size (0 = the smallest that
+    fits plus `extra_bytes` of free space). `overprovision` is the percentage
+    mkfs.f2fs reserves (default 5); `reserved_segments` overrides the GC
+    reserve (0 = (100 / overprovision + 1 + 6) * segs_per_sec as mkfs.f2fs);
+    `segs_per_sec` is 1 like Android. `holes` turns all-zero blocks of files
+    into holes; `inline_data` / `inline_dentry` switch the inline forms."""
+    label: str
+    uuid: list[int]
+    total_bytes: int
+    extra_bytes: int
+    overprovision: int
+    reserved_segments: int
+    segs_per_sec: int
+    mkfs_time: int
+    default_mtime: int
+    holes: bool
+    inline_data: bool
+    inline_dentry: bool
+
+    def __init__(self) -> None:
+        self.label = ""
+        self.uuid = []
+        self.total_bytes = 0
+        self.extra_bytes = 0
+        self.overprovision = 5
+        self.reserved_segments = 0
+        self.segs_per_sec = 1
+        self.mkfs_time = 0
+        self.default_mtime = 0
+        self.holes = True
+        self.inline_data = True
+        self.inline_dentry = True
+
+
+class F2fsManifest:
+    """A parsed `f2fs.txt`: the entries, volume label and uuid."""
+    entries: list[F2fsSpec]
+    label: str
+    uuid: list[int]
+
+    def __init__(self) -> None:
+        self.entries = []
+        self.label = ""
+        self.uuid = []
+
+
+class F2fsGeo:
+    """The computed areas of the image (all addresses are block numbers)."""
+    total_blocks: int
+    seg0: int
+    sps: int
+    sec_blocks: int
+    segment_count: int
+    ckpt_segs: int
+    sit_segs: int
+    nat_segs: int
+    ssa_segs: int
+    main_segs: int
+    sec_count: int
+    cp_blk: int
+    sit_blk: int
+    nat_blk: int
+    ssa_blk: int
+    main_blk: int
+    rsvd: int
+    ovp: int
+    user_blocks: int
+    ok: bool
+
+    def __init__(self) -> None:
+        self.total_blocks = 0
+        self.seg0 = 0
+        self.sps = 1
+        self.sec_blocks = BPS
+        self.segment_count = 0
+        self.ckpt_segs = 2
+        self.sit_segs = 0
+        self.nat_segs = 0
+        self.ssa_segs = 0
+        self.main_segs = 0
+        self.sec_count = 0
+        self.cp_blk = 0
+        self.sit_blk = 0
+        self.nat_blk = 0
+        self.ssa_blk = 0
+        self.main_blk = 0
+        self.rsvd = 0
+        self.ovp = 0
+        self.user_blocks = 0
+        self.ok = False
+
+
+class _Info:
+    """What the plan decided for one inode."""
+    nid: int
+    mode: int
+    ftype: int
+    links: int
+    pino: int
+    size: int
+    blocks: int
+    inline: int
+    xwords: int
+    xneed: bool
+    xnid: int
+    nblk: int
+    addrs_n: int
+    depth: int
+    in_dir: bool
+    nameb: list[int]
+    xbuf: list[int]
+    sym: list[int]
+    runs: list[int]
+    dk: list[int]
+    dnids: list[int]
+    iid: list[int]
+    inids: list[int]
+    dnames: list[list[int]]
+    dinos: list[int]
+    dtypes: list[int]
+    dhash: list[int]
+    dblk: list[int]
+    dslot: list[int]
+
+    def __init__(self) -> None:
+        self.nid = 0
+        self.mode = 0
+        self.ftype = 1
+        self.links = 1
+        self.pino = 0
+        self.size = 0
+        self.blocks = 1
+        self.inline = 0
+        self.xwords = 0
+        self.xneed = False
+        self.xnid = 0
+        self.nblk = 0
+        self.addrs_n = INODE_ADDRS
+        self.depth = 0
+        self.in_dir = False
+        self.nameb = []
+        self.xbuf = []
+        self.sym = []
+        self.runs = []
+        self.dk = []
+        self.dnids = []
+        self.iid = []
+        self.inids = []
+        self.dnames = []
+        self.dinos = []
+        self.dtypes = []
+        self.dhash = []
+        self.dblk = []
+        self.dslot = []
+
+
+class F2fsPlan:
+    """The computed image: geometry, counters and the per-inode layout."""
+    params: F2fsParams
+    geo: F2fsGeo
+    specs: list[F2fsSpec]
+    info: list[_Info]
+    parent: list[int]
+    kids: list[list[int]]
+    nid_of: list[int]
+    order: list[int]
+    lcnt: list[int]
+    next_nid: int
+    inodes: int
+    nodes: int
+    data_blocks: int
+    valid_blocks: int
+    total_bytes: int
+    uuid: list[int]
+    label: str
+    mtime: int
+
+    def __init__(self) -> None:
+        self.params = F2fsParams()
+        self.geo = F2fsGeo()
+        self.specs = []
+        self.info = []
+        self.parent = []
+        self.kids = []
+        self.nid_of = []
+        self.order = []
+        self.lcnt = [0, 0, 0, 0, 0, 0]
+        self.next_nid = 4
+        self.inodes = 0
+        self.nodes = 0
+        self.data_blocks = 0
+        self.valid_blocks = 0
+        self.total_bytes = 0
+        self.uuid = []
+        self.label = ""
+        self.mtime = 0
+
+
+class _State:
+    """Allocation state while the image is written."""
+    sections: list[list[int]]
+    cnt: list[int]
+    next_sec: int
+    ssa: dict[int, list[int]]
+    nat: dict[int, list[int]]
+    seed: int
+
+    def __init__(self) -> None:
+        self.sections = [[], [], [], [], [], []]
+        self.cnt = [0, 0, 0, 0, 0, 0]
+        self.next_sec = 0
+        self.ssa = {}
+        self.nat = {}
+        self.seed = 0
+
+
+# ---------------------------------------------------------------- helpers
+
+def put16(b: list[int], o: int, v: int) -> None:
+    b[o] = v & 255
+    b[o + 1] = (v >> 8) & 255
+
+
+def put32(b: list[int], o: int, v: int) -> None:
+    b[o] = v & 255
+    b[o + 1] = (v >> 8) & 255
+    b[o + 2] = (v >> 16) & 255
+    b[o + 3] = (v >> 24) & 255
+
+
+def put64(b: list[int], o: int, v: int) -> None:
+    put32(b, o, v & M32)
+    put32(b, o + 4, (v >> 32) & M32)
+
+
+def _utf8(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        c: int = ord(ch)
+        if c < 0x80:
+            out.append(c)
+        elif c < 0x800:
+            out.append(0xC0 | (c >> 6))
+            out.append(0x80 | (c & 63))
+        elif c < 0x10000:
+            out.append(0xE0 | (c >> 12))
+            out.append(0x80 | ((c >> 6) & 63))
+            out.append(0x80 | (c & 63))
+        else:
+            out.append(0xF0 | (c >> 18))
+            out.append(0x80 | ((c >> 12) & 63))
+            out.append(0x80 | ((c >> 6) & 63))
+            out.append(0x80 | (c & 63))
+    return out
+
+
+def _hexval(c: int) -> int:
+    if c >= 48 and c <= 57:
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+
+def bytes_of_hex(s: str) -> list[int]:
+    """Decode a hex string (any case); raises ValueError for bad digits."""
+    out: list[int] = []
+    if len(s) % 2 != 0:
+        raise ValueError("f2fs: odd length hex string")
+    i: int = 0
+    while i < len(s):
+        hi: int = _hexval(ord(s[i]))
+        lo: int = _hexval(ord(s[i + 1]))
+        if hi < 0 or lo < 0:
+            raise ValueError("f2fs: bad hex string")
+        out.append(hi * 16 + lo)
+        i += 2
+    return out
+
+
+def _all_zero(b: list[int]) -> bool:
+    i: int = 0
+    n: int = len(b)
+    while i < n:
+        if b[i] != 0:
+            return False
+        i += 1
+    return True
+
+
+def _type_bits(kind: str) -> int:
+    if kind == "dir":
+        return S_IFDIR
+    if kind == "file":
+        return S_IFREG
+    if kind == "symlink":
+        return S_IFLNK
+    if kind == "chr":
+        return S_IFCHR
+    if kind == "blk":
+        return S_IFBLK
+    if kind == "fifo":
+        return S_IFIFO
+    if kind == "sock":
+        return S_IFSOCK
+    raise ValueError("f2fs: unsupported entry kind '" + kind + "'")
+
+
+def _ftype(kind: str) -> int:
+    """The dentry file type: 1 file, 2 dir, 3 chr, 4 blk, 5 fifo, 6 sock, 7 symlink."""
+    if kind == "file":
+        return 1
+    if kind == "dir":
+        return 2
+    if kind == "chr":
+        return 3
+    if kind == "blk":
+        return 4
+    if kind == "fifo":
+        return 5
+    if kind == "sock":
+        return 6
+    if kind == "symlink":
+        return 7
+    raise ValueError("f2fs: unsupported entry kind '" + kind + "'")
+
+
+def _basename(path: str) -> str:
+    i: int = path.rfind("/")
+    if i < 0:
+        return path
+    return path[i + 1:len(path)]
+
+
+def _parent_path(path: str) -> str:
+    i: int = path.rfind("/")
+    if i < 0:
+        return "."
+    return path[0:i]
+
+
+def _valid_path(path: str) -> bool:
+    if path == ".":
+        return True
+    if len(path) == 0 or path[0] == "/" or path.find("\\") >= 0 or path.find("\n") >= 0 or path.find("\t") >= 0 or path.find("\r") >= 0:
+        return False
+    for part in path.split("/"):
+        if part == "" or part == "." or part == "..":
+            return False
+        if len(_utf8(part)) > 255:
+            return False
+    return True
+
+
+# ---------------------------------------------------------------- directory hash
+
+def _tea(buf: list[int], inp: list[int]) -> None:
+    sm: int = 0
+    b0: int = buf[0]
+    b1: int = buf[1]
+    n: int = 16
+    while n > 0:
+        sm = (sm + 0x9E3779B9) & M32
+        b0 = (b0 + ((((b1 << 4) + inp[0]) ^ (b1 + sm) ^ ((b1 >> 5) + inp[1])) & M32)) & M32
+        b1 = (b1 + ((((b0 << 4) + inp[2]) ^ (b0 + sm) ^ ((b0 >> 5) + inp[3])) & M32)) & M32
+        n -= 1
+    buf[0] = (buf[0] + b0) & M32
+    buf[1] = (buf[1] + b1) & M32
+
+
+def _str2hashbuf(msg: list[int], off: int, length: int, buf: list[int]) -> None:
+    pad: int = (length | (length << 8)) & M32
+    pad = (pad | (pad << 16)) & M32
+    val: int = pad
+    num: int = 4
+    n: int = length
+    if n > 16:
+        n = 16
+    bi: int = 0
+    i: int = 0
+    while i < n:
+        if (i % 4) == 0:
+            val = pad
+        val = (msg[off + i] + (val << 8)) & M32
+        if (i % 4) == 3:
+            buf[bi] = val
+            bi += 1
+            val = pad
+            num -= 1
+        i += 1
+    num -= 1
+    if num >= 0:
+        buf[bi] = val
+        bi += 1
+    num -= 1
+    while num >= 0:
+        buf[bi] = pad
+        bi += 1
+        num -= 1
+
+
+def f2fs_dentry_hash(name: list[int]) -> int:
+    """The hash F2FS stores in a directory entry: TEA based, all 32 bits. (The
+    kernel masks it with `~F2FS_HASH_COL_BIT`, a 64 bit constant `1 << 63`, which
+    leaves a 32 bit hash unchanged.)"""
+    n: int = len(name)
+    if n == 0:
+        return 0
+    if n <= 2 and name[0] == 46 and (n == 1 or name[1] == 46):
+        return 0
+    buf: list[int] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476]
+    inp: list[int] = [0, 0, 0, 0]
+    p: int = 0
+    ln: int = n
+    while ln > 0:
+        _str2hashbuf(name, p, ln, inp)
+        _tea(buf, inp)
+        p += 16
+        ln -= 16
+    return buf[0]
+
+
+# ---------------------------------------------------------------- manifest
+
+def f2fs_parse_manifest(text: str) -> F2fsManifest:
+    """Parse the manifest `f2fs.txt` written by `f2fs.files.f2fs_extract_image`.
+    Files that share an inode number (and have nlink > 1) become hard links.
+    Raises ValueError for a bad manifest, compressed or encrypted items."""
+    m: F2fsManifest = F2fsManifest()
+    first: bool = True
+    firstidx: dict[int, int] = {}
+    for line in text.split("\n"):
+        ln: str = line
+        if len(ln) > 0 and ln[len(ln) - 1] == "\r":
+            ln = ln[0:len(ln) - 1]
+        if len(ln) == 0:
+            continue
+        if first:
+            first = False
+            if ln != "magic=f2fs":
+                raise ValueError("f2fs: not an f2fs manifest (first line must be magic=f2fs)")
+            continue
+        if ln[0:7] == "volume=":
+            m.label = ln[7:len(ln)]
+            continue
+        if ln[0:5] == "uuid=":
+            m.uuid = bytes_of_hex(ln[5:len(ln)].replace("-", ""))
+            if len(m.uuid) != 16 and len(m.uuid) != 0:
+                raise ValueError("f2fs: bad uuid in the manifest")
+            continue
+        f: list[str] = ln.split("\t")
+        if len(f) < 11:
+            raise ValueError("f2fs: bad manifest line: " + ln)
+        e: F2fsSpec = F2fsSpec()
+        e.kind = f[0]
+        if e.kind == "compressed" or e.kind == "encrypted":
+            raise ValueError("f2fs: the manifest lists a " + e.kind + " item (" + f[10] + "), which cannot be packed")
+        e.mode = int(f[1]) & 4095
+        e.uid = int(f[2])
+        e.gid = int(f[3])
+        e.mtime = int(f[4])
+        e.size = int(f[5])
+        e.ino = int(f[6])
+        e.nlink = int(f[7])
+        e.rdev_major = int(f[8])
+        e.rdev_minor = int(f[9])
+        e.path = f[10]
+        if len(f) > 11:
+            e.target = f[11]
+        if len(f) > 12:
+            e.selinux = f[12]
+        if len(f) > 13:
+            e.caps = f[13]
+        if e.kind == "file" and e.nlink > 1 and e.ino > 0:
+            if e.ino in firstidx:
+                e.link_of = m.entries[firstidx[e.ino]].path
+            else:
+                firstidx[e.ino] = len(m.entries)
+        m.entries.append(e)
+    if first:
+        raise ValueError("f2fs: empty manifest")
+    return m
+
+
+# ---------------------------------------------------------------- xattrs
+
+def _xattr_split(name: str) -> list[int]:
+    """[index, prefix length] of an xattr name."""
+    if name[0:5] == "user.":
+        return [1, 5]
+    if name[0:8] == "trusted.":
+        return [4, 8]
+    if name[0:9] == "security.":
+        return [6, 9]
+    if name == "system.posix_acl_access":
+        return [2, len(name)]
+    if name == "system.posix_acl_default":
+        return [3, len(name)]
+    raise ValueError("f2fs: unsupported xattr name '" + name + "'")
+
+
+def _xattr_entry(name: str, value: list[int]) -> list[int]:
+    sp: list[int] = _xattr_split(name)
+    suffix: list[int] = _utf8(name[sp[1]:len(name)])
+    if len(suffix) > 255 or len(value) > 65535:
+        raise ValueError("f2fs: xattr '" + name + "' is too long")
+    out: list[int] = [sp[0], len(suffix), len(value) & 255, len(value) >> 8]
+    out += suffix
+    out += value
+    while len(out) % 4 != 0:
+        out.append(0)
+    return out
+
+
+def _xattr_buf(sp: F2fsSpec) -> list[int]:
+    """The whole xattr area (header, entries, terminator) or [] when there is none."""
+    body: list[int] = []
+    seen: dict[str, bool] = {}
+    if sp.selinux != "":
+        lab: list[int] = _utf8(sp.selinux)
+        lab.append(0)
+        ea: list[int] = _xattr_entry("security.selinux", lab)
+        body += ea
+        seen["security.selinux"] = True
+    if sp.caps != "":
+        cv: list[int] = bytes_of_hex(sp.caps)
+        eb: list[int] = _xattr_entry("security.capability", cv)
+        body += eb
+        seen["security.capability"] = True
+    for x in sp.xattrs:
+        if x.name in seen:
+            continue
+        seen[x.name] = True
+        ec: list[int] = _xattr_entry(x.name, x.value)
+        body += ec
+    if len(body) == 0:
+        return []
+    out: list[int] = [0] * 24
+    put32(out, 0, 0xF2F52011)
+    put32(out, 4, 1)
+    out += body
+    out += [0, 0, 0, 0]
+    return out
+
+
+# ---------------------------------------------------------------- planning
+
+def _next_nid(p: F2fsPlan) -> int:
+    n: int = p.next_nid
+    p.next_nid = n + 1
+    return n
+
+
+def _prepare(p: F2fsPlan, entries: list[F2fsSpec]) -> None:
+    specs: list[F2fsSpec] = []
+    idx: dict[str, int] = {}
+    for e in entries:
+        if not _valid_path(e.path):
+            raise ValueError("f2fs: unsafe or invalid path '" + e.path + "'")
+        if e.path in idx:
+            raise ValueError("f2fs: duplicate path '" + e.path + "'")
+        _type_bits(e.kind)
+        idx[e.path] = len(specs)
+        specs.append(e)
+    if "." not in idx:
+        r: F2fsSpec = F2fsSpec()
+        r.path = "."
+        r.kind = "dir"
+        r.mode = 493
+        r.mtime = p.params.default_mtime
+        idx["."] = len(specs)
+        specs.append(r)
+    if specs[idx["."]].kind != "dir":
+        raise ValueError("f2fs: the root entry must be a directory")
+    i: int = 0
+    while i < len(specs):
+        pp: str = _parent_path(specs[i].path)
+        if specs[i].path != "." and pp not in idx:
+            d: F2fsSpec = F2fsSpec()
+            d.path = pp
+            d.kind = "dir"
+            d.mode = 493
+            d.mtime = p.params.default_mtime
+            idx[pp] = len(specs)
+            specs.append(d)
+        i += 1
+    n: int = len(specs)
+    p.specs = specs
+    p.parent = [0] * n
+    p.kids = []
+    p.info = []
+    p.nid_of = [0] * n
+    i = 0
+    while i < n:
+        p.kids.append([])
+        inf: _Info = _Info()
+        p.info.append(inf)
+        i += 1
+    names: list[list[str]] = []
+    i = 0
+    while i < n:
+        names.append([])
+        i += 1
+    i = 0
+    while i < n:
+        if specs[i].path == ".":
+            p.parent[i] = i
+        else:
+            pi: int = idx[_parent_path(specs[i].path)]
+            if specs[pi].kind != "dir":
+                raise ValueError("f2fs: '" + specs[i].path + "' is below '" + specs[pi].path + "' which is not a directory")
+            p.parent[i] = pi
+            names[pi].append(_basename(specs[i].path))
+        i += 1
+    i = 0
+    while i < n:
+        names[i].sort()
+        for nm in names[i]:
+            full: str = nm
+            if specs[i].path != ".":
+                full = specs[i].path + "/" + nm
+            p.kids[i].append(idx[full])
+        i += 1
+    # depth first order: parents before children
+    stack: list[int] = [idx["."]]
+    order: list[int] = []
+    while len(stack) > 0:
+        cur: int = stack.pop()
+        order.append(cur)
+        kk: int = len(p.kids[cur]) - 1
+        while kk >= 0:
+            stack.append(p.kids[cur][kk])
+            kk -= 1
+    if len(order) != n:
+        raise ValueError("f2fs: internal error: the tree has unreachable entries")
+    # hard links
+    link_target: list[int] = [-1] * n
+    i = 0
+    while i < n:
+        if specs[i].link_of != "":
+            if specs[i].link_of not in idx:
+                raise ValueError("f2fs: hard link target '" + specs[i].link_of + "' does not exist")
+            t: int = idx[specs[i].link_of]
+            if specs[t].kind != "file" or specs[t].link_of != "" or specs[i].kind != "file":
+                raise ValueError("f2fs: hard link '" + specs[i].path + "' must point to a regular file")
+            link_target[i] = t
+        i += 1
+    p.order = []
+    nid: int = 3
+    for s in order:
+        if link_target[s] < 0:
+            p.nid_of[s] = nid
+            nid += 1
+            p.order.append(s)
+    for s2 in order:
+        if link_target[s2] >= 0:
+            p.nid_of[s2] = p.nid_of[link_target[s2]]
+            p.info[link_target[s2]].links += 1
+    p.next_nid = nid
+    for s3 in p.order:
+        if specs[s3].kind == "dir":
+            subdirs: int = 0
+            for c in p.kids[s3]:
+                if specs[c].kind == "dir":
+                    subdirs += 1
+            p.info[s3].links = 2 + subdirs
+    p.mtime = specs[idx["."]].mtime
+
+
+def _inline_max(words: int) -> int:
+    return (INODE_ADDRS - words - 1) * 4
+
+
+def _scan_runs(p: F2fsPlan, sp: F2fsSpec, size: int, data: DataSource) -> list[int]:
+    """Runs [start, count, ...] of logical blocks that hold data (all-zero blocks are holes)."""
+    nblocks: int = (size + BLK - 1) // BLK
+    runs: list[int] = []
+    if p.params.holes:
+        hint: list[int] = data.data_runs(sp.path, size)
+        if len(hint) != 1 or hint[0] != -1:
+            return hint
+    if not p.params.holes:
+        runs.append(0)
+        runs.append(nblocks)
+        return runs
+    pos: int = 0
+    cur_start: int = -1
+    cur_len: int = 0
+    while pos < size:
+        want: int = size - pos
+        if want > PIECE:
+            want = PIECE
+        chunk: list[int] = data.read(sp.path, pos, want)
+        if len(chunk) != want:
+            raise ValueError("f2fs: file '" + sp.path + "' is shorter than its size")
+        nb: int = (want + BLK - 1) // BLK
+        b: int = 0
+        while b < nb:
+            lo: int = b * BLK
+            hi: int = lo + BLK
+            if hi > want:
+                hi = want
+            nz: bool = False
+            j: int = lo
+            while j < hi:
+                if chunk[j] != 0:
+                    nz = True
+                    break
+                j += 1
+            blk: int = pos // BLK + b
+            if nz:
+                if cur_start >= 0 and cur_start + cur_len == blk:
+                    cur_len += 1
+                else:
+                    if cur_start >= 0:
+                        runs.append(cur_start)
+                        runs.append(cur_len)
+                    cur_start = blk
+                    cur_len = 1
+            b += 1
+        pos += want
+    if cur_start >= 0:
+        runs.append(cur_start)
+        runs.append(cur_len)
+    return runs
+
+
+def _shape_nodes(p: F2fsPlan, st: _Info, is_dir: bool) -> None:
+    """From st.runs: the direct / indirect node blocks, their ids and the counters."""
+    runs: list[int] = st.runs
+    an: int = st.addrs_n
+    nblk: int = 0
+    ks: list[int] = []
+    last: int = -1
+    r: int = 0
+    while r < len(runs):
+        s: int = runs[r]
+        ln: int = runs[r + 1]
+        nblk += ln
+        e: int = s + ln - 1
+        if e >= an:
+            lo: int = s
+            if lo < an:
+                lo = an
+            k0: int = (lo - an) // ADDRS_PER_DN
+            k1: int = (e - an) // ADDRS_PER_DN
+            k: int = k0
+            if k <= last:
+                k = last + 1
+            while k <= k1:
+                ks.append(k)
+                last = k
+                k += 1
+        r += 2
+    st.nblk = nblk
+    st.dk = ks
+    st.dnids = []
+    st.iid = []
+    st.inids = []
+    seen: dict[int, bool] = {}
+    for kx in ks:
+        if kx >= 2038 + ADDRS_PER_DN * ADDRS_PER_DN:
+            raise ValueError("f2fs: file is too large")
+        need: list[int] = []
+        if kx >= 2 and kx < 1020:
+            need.append(0)
+        elif kx >= 1020 and kx < 2038:
+            need.append(1)
+        elif kx >= 2038:
+            need.append(2)
+            need.append(3 + (kx - 2038) // ADDRS_PER_DN)
+        for q in need:
+            if q not in seen:
+                seen[q] = True
+                st.iid.append(q)
+    for kd in ks:
+        st.dnids.append(_next_nid(p))
+    for qi in st.iid:
+        st.inids.append(_next_nid(p))
+    if st.xneed:
+        st.xnid = _next_nid(p)
+    nl: int = LOG_WARM_NODE
+    dl: int = LOG_WARM_DATA
+    if is_dir:
+        nl = LOG_HOT_NODE
+        dl = LOG_HOT_DATA
+    extra: int = len(st.iid)
+    if st.xneed:
+        extra += 1
+    st.blocks = 1 + nblk + len(ks) + extra
+    p.lcnt[nl] += 1 + len(ks)
+    p.lcnt[LOG_COLD_NODE] += extra
+    p.lcnt[dl] += nblk
+    p.inodes += 1
+    p.nodes += 1 + len(ks) + extra
+    p.data_blocks += nblk
+    p.valid_blocks += 1 + len(ks) + extra + nblk
+
+
+def _slots(n: int) -> int:
+    return (n + 7) // 8
+
+
+def _shape_dir(p: F2fsPlan, i: int, st: _Info) -> None:
+    sp: F2fsSpec = p.specs[i]
+    st.dnames = [[46], [46, 46]]
+    st.dinos = [st.nid, st.pino]
+    st.dtypes = [2, 2]
+    for c in p.kids[i]:
+        cname: list[int] = _utf8(_basename(p.specs[c].path))
+        st.dnames.append(cname)
+        st.dinos.append(p.nid_of[c])
+        st.dtypes.append(_ftype(p.specs[c].kind))
+    n: int = len(st.dnames)
+    st.dhash = []
+    total: int = 0
+    e: int = 0
+    while e < n:
+        st.dhash.append(f2fs_dentry_hash(st.dnames[e]))
+        total += _slots(len(st.dnames[e]))
+        e += 1
+    st.dblk = [0] * n
+    st.dslot = [0] * n
+    maxin: int = _inline_max(st.xwords)
+    nr_inline: int = (maxin * 8) // 153
+    if p.params.inline_dentry and total <= nr_inline:
+        st.in_dir = True
+        st.inline |= 0x04 | 0x10
+        st.size = maxin
+        st.depth = 1
+        slot: int = 0
+        e = 0
+        while e < n:
+            st.dblk[e] = -1
+            st.dslot[e] = slot
+            slot += _slots(len(st.dnames[e]))
+            e += 1
+        st.runs = []
+        _shape_nodes(p, st, True)
+        return
+    # hash buckets like the kernel: level by level, first fit in the bucket's blocks
+    used: dict[int, list[int]] = {}
+    maxb: int = 0
+    depth: int = 1
+    e = 0
+    while e < n:
+        sl: int = _slots(len(st.dnames[e]))
+        placed: bool = False
+        if e < 2:
+            if 0 not in used:
+                used[0] = [0] * 214
+            used[0][e] = 1
+            st.dblk[e] = 0
+            st.dslot[e] = e
+            placed = True
+        level: int = 0
+        while not placed:
+            if level >= 30:
+                raise ValueError("f2fs: directory '" + sp.path + "' is too large")
+            nbucket: int = 1 << level
+            bidx: int = 2 * ((1 << level) - 1) + 2 * (st.dhash[e] % nbucket)
+            bb: int = 0
+            while bb < 2 and not placed:
+                blkno: int = bidx + bb
+                if blkno not in used:
+                    used[blkno] = [0] * 214
+                fl: list[int] = used[blkno]
+                s0: int = 0
+                while s0 + sl <= 214 and not placed:
+                    free: bool = True
+                    q: int = 0
+                    while q < sl:
+                        if fl[s0 + q] != 0:
+                            free = False
+                            s0 = s0 + q
+                            break
+                        q += 1
+                    if free:
+                        q = 0
+                        while q < sl:
+                            fl[s0 + q] = 1
+                            q += 1
+                        st.dblk[e] = blkno
+                        st.dslot[e] = s0
+                        placed = True
+                        if blkno > maxb:
+                            maxb = blkno
+                        if level + 1 > depth:
+                            depth = level + 1
+                    else:
+                        s0 += 1
+                bb += 1
+            level += 1
+        e += 1
+    st.depth = depth
+    st.size = (maxb + 1) * BLK
+    keys: list[int] = []
+    for kb in used:
+        keys.append(kb)
+    keys.sort()
+    runs: list[int] = []
+    for kb2 in keys:
+        if len(runs) > 0 and runs[len(runs) - 2] + runs[len(runs) - 1] == kb2:
+            runs[len(runs) - 1] = runs[len(runs) - 1] + 1
+        else:
+            runs.append(kb2)
+            runs.append(1)
+    st.runs = runs
+    _shape_nodes(p, st, True)
+
+
+def _shape(p: F2fsPlan, i: int, data: DataSource) -> None:
+    sp: F2fsSpec = p.specs[i]
+    st: _Info = p.info[i]
+    kind: str = sp.kind
+    st.nid = p.nid_of[i]
+    st.mode = (sp.mode & 4095) | _type_bits(kind)
+    st.ftype = _ftype(kind)
+    st.pino = p.nid_of[p.parent[i]]
+    st.nameb = []
+    if sp.path != ".":
+        st.nameb = _utf8(_basename(sp.path))
+    st.xbuf = _xattr_buf(sp)
+    xlen: int = len(st.xbuf)
+    if xlen > 0:
+        st.xwords = XATTR_INLINE_WORDS
+        st.inline = 0x01
+        if xlen > XATTR_INLINE_WORDS * 4:
+            if xlen > XATTR_INLINE_WORDS * 4 + XATTR_NODE_BYTES:
+                raise ValueError("f2fs: the extended attributes of '" + sp.path + "' are too large")
+            st.xneed = True
+    st.addrs_n = INODE_ADDRS - st.xwords
+    maxin: int = _inline_max(st.xwords)
+    if kind == "dir":
+        _shape_dir(p, i, st)
+        return
+    if kind == "file":
+        st.size = sp.size
+        if sp.size > 0:
+            if p.params.inline_data and sp.size <= maxin:
+                st.inline |= 0x02 | 0x08
+            else:
+                st.runs = _scan_runs(p, sp, sp.size, data)
+    elif kind == "symlink":
+        st.sym = _utf8(sp.target)
+        st.size = len(st.sym)
+        if st.size == 0 or st.size >= BLK:
+            raise ValueError("f2fs: symlink '" + sp.path + "' has an invalid target length")
+        if p.params.inline_data and st.size <= maxin:
+            st.inline |= 0x02 | 0x08
+        else:
+            st.runs = [0, 1]
+    _shape_nodes(p, st, False)
+
+
+def _geometry(total_blocks: int, sps: int, ovp_pct: int, rsvd_param: int) -> F2fsGeo:
+    """The area sizes mkfs.f2fs would choose for a device of `total_blocks`."""
+    g: F2fsGeo = F2fsGeo()
+    g.total_blocks = total_blocks
+    g.sps = sps
+    g.sec_blocks = sps * BPS
+    g.seg0 = ((2 + g.sec_blocks - 1) // g.sec_blocks) * g.sec_blocks
+    avail: int = total_blocks - g.seg0
+    if avail < 0:
+        avail = 0
+    seg: int = avail // BPS
+    seg = (seg // sps) * sps
+    g.ckpt_segs = 2
+    sit_blocks: int = (seg + SIT_PER_BLK - 1) // SIT_PER_BLK
+    sit_one: int = (sit_blocks + BPS - 1) // BPS
+    if sit_one < 1:
+        sit_one = 1
+    g.sit_segs = sit_one * 2
+    valid: int = (seg - g.ckpt_segs - g.sit_segs) * BPS
+    if valid < 0:
+        valid = 0
+    nat_blocks: int = (valid + NAT_PER_BLK - 1) // NAT_PER_BLK
+    nat_one: int = (nat_blocks + BPS - 1) // BPS
+    if nat_one < 1:
+        nat_one = 1
+    max_nat: int = ((4092 - 192) - sit_one * 64) // 64
+    if nat_one > max_nat:
+        nat_one = max_nat
+    g.nat_segs = nat_one * 2
+    valid2: int = (seg - g.ckpt_segs - g.sit_segs - g.nat_segs) * BPS
+    if valid2 < 0:
+        valid2 = 0
+    ssa_blocks: int = valid2 // BPS + 1
+    g.ssa_segs = (ssa_blocks + BPS - 1) // BPS
+    meta: int = g.ckpt_segs + g.sit_segs + g.nat_segs + g.ssa_segs
+    pad: int = (sps - meta % sps) % sps
+    g.ssa_segs += pad
+    meta += pad
+    g.main_segs = 0
+    if seg > meta:
+        g.main_segs = ((seg - meta) // sps) * sps
+    g.sec_count = g.main_segs // sps
+    g.segment_count = meta + g.main_segs
+    g.cp_blk = g.seg0
+    g.sit_blk = g.cp_blk + g.ckpt_segs * BPS
+    g.nat_blk = g.sit_blk + g.sit_segs * BPS
+    g.ssa_blk = g.nat_blk + g.nat_segs * BPS
+    g.main_blk = g.ssa_blk + g.ssa_segs * BPS
+    g.rsvd = rsvd_param
+    if g.rsvd <= 0:
+        g.rsvd = (100 // ovp_pct + 1 + 6) * sps
+    ovp: int = g.rsvd
+    if g.main_segs > g.rsvd:
+        ovp = g.rsvd + ((g.main_segs - g.rsvd) * ovp_pct) // 100
+    g.ovp = ovp
+    g.user_blocks = 0
+    if g.main_segs > ovp:
+        g.user_blocks = (g.main_segs - ovp) * BPS
+    g.ok = sit_one * 64 <= 1950 and g.sec_count >= 9 and g.main_segs > ovp
+    return g
+
+
+def _sections_needed(p: F2fsPlan) -> int:
+    sb: int = p.params.segs_per_sec * BPS
+    total: int = 0
+    l: int = 0
+    while l < 6:
+        total += p.lcnt[l] // sb + 1
+        l += 1
+    return total
+
+
+def _fits(p: F2fsPlan, g: F2fsGeo) -> bool:
+    if not g.ok:
+        return False
+    if _sections_needed(p) > g.sec_count:
+        return False
+    if g.user_blocks < p.valid_blocks:
+        return False
+    return (p.next_nid) <= (g.nat_segs // 2) * BPS * NAT_PER_BLK
+
+
+def _fit(p: F2fsPlan) -> None:
+    pr: F2fsParams = p.params
+    if pr.segs_per_sec < 1 or pr.segs_per_sec > 64:
+        raise ValueError("f2fs: segs_per_sec must be between 1 and 64")
+    if pr.overprovision < 1 or pr.overprovision > 100:
+        raise ValueError("f2fs: overprovision must be between 1 and 100 percent")
+    sps: int = pr.segs_per_sec
+    g: F2fsGeo = F2fsGeo()
+    if pr.total_bytes > 0:
+        g = _geometry(pr.total_bytes // BLK, sps, pr.overprovision, pr.reserved_segments)
+        if not _fits(p, g):
+            raise ValueError("f2fs: the files do not fit in " + str(pr.total_bytes) + " bytes (need more than that; use total_bytes=0 for the minimum)")
+        p.total_bytes = (pr.total_bytes // BLK) * BLK
+    else:
+        sb: int = sps * BPS
+        seg0: int = ((2 + sb - 1) // sb) * sb
+        seg: int = ((_sections_needed(p) * sps + 12 + sps - 1) // sps) * sps
+        found: bool = False
+        tries: int = 0
+        while not found:
+            g = _geometry(seg0 + seg * BPS, sps, pr.overprovision, pr.reserved_segments)
+            if _fits(p, g):
+                found = True
+            else:
+                seg += sps
+                tries += 1
+                if tries > 50000000:
+                    raise ValueError("f2fs: cannot find an image size that fits")
+        extra: int = (pr.extra_bytes + sb * BLK - 1) // (sb * BLK)
+        if extra > 0:
+            seg += extra * sps
+            g = _geometry(seg0 + seg * BPS, sps, pr.overprovision, pr.reserved_segments)
+        p.total_bytes = (seg0 + seg * BPS) * BLK
+    p.geo = g
+    # uuid
+    u: list[int] = pr.uuid
+    if len(u) != 16:
+        u = []
+        h: int = 0x811C9DC5
+        lab: list[int] = _utf8(pr.label)
+        j: int = 0
+        while j < 16:
+            if j < len(lab):
+                h = ((h ^ lab[j]) * 16777619) & M32
+            h = ((h ^ (j + p.valid_blocks)) * 16777619) & M32
+            u.append((h >> 8) & 255)
+            j += 1
+    p.uuid = u
+    p.label = pr.label
+
+
+def f2fs_plan(entries: list[F2fsSpec], params: F2fsParams, data: DataSource) -> F2fsPlan:
+    """Decide the whole layout. The files are read once (through `data`) to
+    find all-zero blocks; raises ValueError for bad entries or when a fixed
+    `total_bytes` is too small."""
+    p: F2fsPlan = F2fsPlan()
+    p.params = params
+    _prepare(p, entries)
+    k: int = 0
+    while k < len(p.order):
+        _shape(p, p.order[k], data)
+        k += 1
+    _fit(p)
+    return p
+
+
+# ---------------------------------------------------------------- writing
+
+def _alloc(p: F2fsPlan, s: _State, log: int, nid: int, ofs: int) -> int:
+    """The next block of log `log`; records its summary entry."""
+    g: F2fsGeo = p.geo
+    c: int = s.cnt[log]
+    si: int = c // g.sec_blocks
+    w: int = c % g.sec_blocks
+    while len(s.sections[log]) <= si:
+        if s.next_sec >= g.sec_count:
+            raise ValueError("f2fs: out of space while writing (plan and image disagree)")
+        s.sections[log].append(s.next_sec)
+        s.next_sec += 1
+    sec: int = s.sections[log][si]
+    seg: int = sec * g.sps + w // BPS
+    rel: int = w % BPS
+    if seg not in s.ssa:
+        s.ssa[seg] = [0] * BPS
+    s.ssa[seg][rel] = nid | (ofs << 32)
+    s.cnt[log] = c + 1
+    return g.main_blk + sec * g.sec_blocks + w
+
+
+def _footer(b: list[int], nid: int, ino: int, flag: int) -> None:
+    put32(b, 4072, nid)
+    put32(b, 4076, ino)
+    put32(b, 4080, flag)
+    put64(b, 4084, CP_VER)
+
+
+def _emit_node(p: F2fsPlan, s: _State, sink: ImageSink, log: int, nid: int, ino: int, b: list[int]) -> None:
+    a: int = _alloc(p, s, log, nid, 0)
+    s.nat[nid] = [ino, a]
+    sink.write(a * BLK, b)
+
+
+def _dnode_ofs(k: int) -> int:
+    if k == 0:
+        return 1
+    if k == 1:
+        return 2
+    if k < 1020:
+        return 4 + (k - 2)
+    if k < 2038:
+        return 1023 + (k - 1020)
+    r: int = k - 2038
+    return 2043 + (r // ADDRS_PER_DN) * 1019 + (r % ADDRS_PER_DN)
+
+
+def _ind_ofs(q: int) -> int:
+    if q == 0:
+        return 3
+    if q == 1:
+        return 1022
+    if q == 2:
+        return 2041
+    return 2042 + (q - 3) * 1019
+
+
+def _dentry_area(b: list[int], bm: int, dent_off: int, name_off: int, st: _Info, ents: list[int]) -> None:
+    for e in ents:
+        slot: int = st.dslot[e]
+        nm: list[int] = st.dnames[e]
+        q: int = dent_off + slot * 11
+        put32(b, q, st.dhash[e])
+        put32(b, q + 4, st.dinos[e])
+        put16(b, q + 8, len(nm))
+        b[q + 10] = st.dtypes[e]
+        j: int = 0
+        while j < len(nm):
+            b[name_off + slot * 8 + j] = nm[j]
+            j += 1
+        sl: int = _slots(len(nm))
+        t: int = 0
+        while t < sl:
+            sb: int = slot + t
+            b[bm + (sb >> 3)] = b[bm + (sb >> 3)] | (1 << (sb & 7))
+            t += 1
+
+
+def _inode_block(p: F2fsPlan, s: _State, sp: F2fsSpec, st: _Info, iaddr: list[int], nids: list[int]) -> list[int]:
+    b: list[int] = [0] * BLK
+    put16(b, 0, st.mode)
+    b[3] = st.inline | 0x20
+    put32(b, 4, sp.uid)
+    put32(b, 8, sp.gid)
+    put32(b, 12, st.links)
+    put64(b, 16, st.size)
+    put64(b, 24, st.blocks)
+    put64(b, 32, sp.mtime)
+    put64(b, 40, sp.mtime)
+    put64(b, 48, sp.mtime)
+    if st.ftype == 2:
+        put32(b, 72, st.depth)
+    put32(b, 76, st.xnid)
+    put32(b, 84, st.pino)
+    put32(b, 88, len(st.nameb))
+    j: int = 0
+    while j < len(st.nameb):
+        b[92 + j] = st.nameb[j]
+        j += 1
+    put16(b, 360, 24)
+    put16(b, 362, st.xwords)
+    put64(b, 372, sp.mtime)
+    # address area (after the 24 byte extra attributes)
+    ao: int = 384
+    j = 0
+    while j < len(iaddr):
+        put32(b, ao + 4 * j, iaddr[j])
+        j += 1
+    put32(b, 4052, nids[0])
+    put32(b, 4056, nids[1])
+    put32(b, 4060, nids[2])
+    put32(b, 4064, nids[3])
+    put32(b, 4068, nids[4])
+    if st.xwords > 0:
+        xi: int = st.xwords * 4
+        n1: int = len(st.xbuf)
+        if n1 > xi:
+            n1 = xi
+        j = 0
+        while j < n1:
+            b[4052 - xi + j] = st.xbuf[j]
+            j += 1
+    return b
+
+
+def _seal_inode(p: F2fsPlan, s: _State, b: list[int], nid: int, flag: int) -> None:
+    _footer(b, nid, nid, flag)
+    sd: list[int] = [nid & 255, (nid >> 8) & 255, (nid >> 16) & 255, (nid >> 24) & 255, 0, 0, 0, 0]
+    c: int = f2fs_crc32(sd, 0, 4, s.seed)
+    c = f2fs_crc32(sd, 4, 4, c)
+    c = f2fs_crc32(b, 0, 368, c)
+    c = f2fs_crc32(sd, 4, 4, c)
+    c = f2fs_crc32(b, 372, BLK - 372, c)
+    put32(b, 368, c)
+
+
+def _emit_inode(p: F2fsPlan, s: _State, i: int, data: DataSource, sink: ImageSink) -> None:
+    sp: F2fsSpec = p.specs[i]
+    st: _Info = p.info[i]
+    nid: int = st.nid
+    is_dir: bool = st.ftype == 2
+    nl: int = LOG_WARM_NODE
+    dl: int = LOG_WARM_DATA
+    if is_dir:
+        nl = LOG_HOT_NODE
+        dl = LOG_HOT_DATA
+    an: int = st.addrs_n
+    iaddr: list[int] = [0] * an
+    nids: list[int] = [0, 0, 0, 0, 0]
+    # node ids by role
+    kmap: dict[int, int] = {}
+    q: int = 0
+    while q < len(st.dk):
+        kmap[st.dk[q]] = st.dnids[q]
+        q += 1
+    imap: dict[int, int] = {}
+    q = 0
+    while q < len(st.iid):
+        imap[st.iid[q]] = st.inids[q]
+        q += 1
+    if 0 in kmap:
+        nids[0] = kmap[0]
+    if 1 in kmap:
+        nids[1] = kmap[1]
+    if 0 in imap:
+        nids[2] = imap[0]
+    if 1 in imap:
+        nids[3] = imap[1]
+    if 2 in imap:
+        nids[4] = imap[2]
+    # ---- inline content
+    ib: list[int] = []
+    if (st.inline & 0x02) != 0:
+        if st.ftype == 7:
+            ib = st.sym
+        else:
+            ib = data.read(sp.path, 0, st.size)
+            if len(ib) != st.size:
+                raise ValueError("f2fs: file '" + sp.path + "' is shorter than its size")
+    # ---- data blocks
+    cur_k: int = -1
+    cur_blk: list[int] = []
+    r: int = 0
+    dir_blocks: dict[int, list[int]] = {}
+    if is_dir and not st.in_dir:
+        e: int = 0
+        while e < len(st.dblk):
+            bi: int = st.dblk[e]
+            if bi not in dir_blocks:
+                dir_blocks[bi] = []
+            dir_blocks[bi].append(e)
+            e += 1
+    while r < len(st.runs):
+        rs: int = st.runs[r]
+        rl: int = st.runs[r + 1]
+        done: int = 0
+        while done < rl:
+            take: int = rl - done
+            if take > 256:
+                take = 256
+            first: int = rs + done
+            # content of the logical blocks first .. first+take-1
+            content: list[int] = []
+            t: int = 0
+            if is_dir:
+                content = [0] * (take * BLK)
+                while t < take:
+                    ents: list[int] = dir_blocks[first + t]
+                    blkb: list[int] = [0] * BLK
+                    _dentry_area(blkb, 0, 30, 30 + 214 * 11, st, ents)
+                    content[t * BLK:(t + 1) * BLK] = blkb
+                    t += 1
+                t = 0
+            elif st.ftype == 7:
+                content = [0] * BLK
+                content[0:len(st.sym)] = st.sym
+            else:
+                off: int = first * BLK
+                want: int = take * BLK
+                if off + want > st.size:
+                    want = st.size - off
+                content = data.read(sp.path, off, want)
+                if len(content) != want:
+                    raise ValueError("f2fs: file '" + sp.path + "' is shorter than its size")
+                if want < take * BLK:
+                    content.extend([0] * (take * BLK - want))
+            # allocate the blocks and write the contiguous pieces
+            t = 0
+            pstart: int = 0
+            plen: int = 0
+            pfirst: int = 0
+            while t < take:
+                idx: int = first + t
+                owner: int = nid
+                ofs: int = idx
+                if idx >= an:
+                    kk: int = (idx - an) // ADDRS_PER_DN
+                    owner = kmap[kk]
+                    ofs = (idx - an) % ADDRS_PER_DN
+                a: int = _alloc(p, s, dl, owner, ofs)
+                if idx < an:
+                    iaddr[idx] = a
+                else:
+                    kk2: int = (idx - an) // ADDRS_PER_DN
+                    if kk2 != cur_k:
+                        if cur_k >= 0:
+                            _footer(cur_blk, kmap[cur_k], nid, (_dnode_ofs(cur_k) << 7) | (0 if is_dir else 1))
+                            _emit_node(p, s, sink, nl, kmap[cur_k], nid, cur_blk)
+                        cur_k = kk2
+                        cur_blk = [0] * BLK
+                    put32(cur_blk, ((idx - an) % ADDRS_PER_DN) * 4, a)
+                if plen > 0 and a == pstart + plen:
+                    plen += 1
+                else:
+                    if plen > 0:
+                        piece: list[int] = content[pfirst * BLK:(pfirst + plen) * BLK]
+                        sink.write(pstart * BLK, piece)
+                    pstart = a
+                    plen = 1
+                    pfirst = t
+                t += 1
+            if plen > 0:
+                piece2: list[int] = content[pfirst * BLK:(pfirst + plen) * BLK]
+                sink.write(pstart * BLK, piece2)
+            done += take
+        r += 2
+    if cur_k >= 0:
+        _footer(cur_blk, kmap[cur_k], nid, (_dnode_ofs(cur_k) << 7) | (0 if is_dir else 1))
+        _emit_node(p, s, sink, nl, kmap[cur_k], nid, cur_blk)
+    # ---- indirect nodes
+    iblocks: dict[int, list[int]] = {}
+    for q2 in st.iid:
+        iblocks[q2] = [0] * BLK
+    for kx in st.dk:
+        if kx >= 2 and kx < 1020:
+            put32(iblocks[0], (kx - 2) * 4, kmap[kx])
+        elif kx >= 1020 and kx < 2038:
+            put32(iblocks[1], (kx - 1020) * 4, kmap[kx])
+        elif kx >= 2038:
+            rr: int = kx - 2038
+            put32(iblocks[3 + rr // ADDRS_PER_DN], (rr % ADDRS_PER_DN) * 4, kmap[kx])
+    for q3 in st.iid:
+        if q3 >= 3:
+            put32(iblocks[2], (q3 - 3) * 4, imap[q3])
+    for q4 in st.iid:
+        _footer(iblocks[q4], imap[q4], nid, (_ind_ofs(q4) << 7) | (0 if is_dir else 1))
+        _emit_node(p, s, sink, LOG_COLD_NODE, imap[q4], nid, iblocks[q4])
+    # ---- xattr node
+    if st.xneed:
+        xb: list[int] = [0] * BLK
+        rest: list[int] = st.xbuf[XATTR_INLINE_WORDS * 4:len(st.xbuf)]
+        xb[0:len(rest)] = rest
+        _footer(xb, st.xnid, nid, (0x1FFFFFF << 7) | (0 if is_dir else 1))
+        _emit_node(p, s, sink, LOG_COLD_NODE, st.xnid, nid, xb)
+    # ---- the inode block
+    if st.ftype == 3 or st.ftype == 4:
+        ma: int = sp.rdev_major
+        mi: int = sp.rdev_minor
+        if ma < 256 and mi < 256:
+            iaddr[0] = (ma << 8) | mi
+        else:
+            iaddr[1] = (mi & 255) | (ma << 8) | ((mi & 0xFFFFFF00) << 12)
+    b: list[int] = _inode_block(p, s, sp, st, iaddr, nids)
+    if st.in_dir:
+        maxin: int = _inline_max(st.xwords)
+        nr: int = (maxin * 8) // 153
+        bm: int = (nr + 7) // 8
+        reserved: int = maxin - (19 * nr + bm)
+        base: int = 388
+        ents2: list[int] = []
+        e2: int = 0
+        while e2 < len(st.dblk):
+            ents2.append(e2)
+            e2 += 1
+        _dentry_area(b, base, base + bm + reserved, base + bm + reserved + 11 * nr, st, ents2)
+    elif len(ib) > 0:
+        j2: int = 0
+        while j2 < len(ib):
+            b[388 + j2] = ib[j2]
+            j2 += 1
+    _seal_inode(p, s, b, nid, 0 if is_dir else 1)
+    _emit_node(p, s, sink, nl, nid, nid, b)
+
+
+def _sit_entry(b: list[int], off: int, vtype: int, count: int, mtime: int) -> None:
+    put16(b, off, (vtype << 10) | count)
+    j: int = 0
+    while j < count:
+        b[off + 2 + (j >> 3)] = b[off + 2 + (j >> 3)] | (0x80 >> (j & 7))
+        j += 1
+    put64(b, off + 66, mtime)
+
+
+def _cp_blocks(p: F2fsPlan, s: _State, segno: list[int], blkoff: list[int], sit: dict[int, list[int]], free_segs: int, ver: int) -> list[list[int]]:
+    """The blocks of one checkpoint pack."""
+    g: F2fsGeo = p.geo
+    sit_bytes: int = (g.sit_segs // 2) * 64
+    nat_bytes: int = (g.nat_segs // 2) * 64
+    valid_sum: int = blkoff[0] + blkoff[1] + blkoff[2]
+    npages: int = 1
+    if valid_sum > 439:
+        npages = 2
+        if valid_sum - 439 > 584:
+            npages = 3
+    total: int = 1 + npages + 3 + 1
+    h: list[int] = [0] * BLK
+    put64(h, 0, ver)
+    put64(h, 8, g.user_blocks)
+    put64(h, 16, p.valid_blocks)
+    put32(h, 24, g.rsvd)
+    put32(h, 28, g.ovp)
+    put32(h, 32, free_segs)
+    i: int = 0
+    while i < 8:
+        if i < 3:
+            put32(h, 36 + 4 * i, segno[3 + i])
+            put16(h, 68 + 2 * i, blkoff[3 + i])
+            put32(h, 84 + 4 * i, segno[i])
+            put16(h, 116 + 2 * i, blkoff[i])
+        else:
+            put32(h, 36 + 4 * i, M32)
+            put32(h, 84 + 4 * i, M32)
+        i += 1
+    put32(h, 132, 0x1 | 0x4)
+    put32(h, 136, total)
+    put32(h, 140, 1)
+    put32(h, 144, p.nodes)
+    put32(h, 148, p.inodes)
+    put32(h, 152, p.next_nid)
+    put32(h, 156, sit_bytes)
+    put32(h, 160, nat_bytes)
+    put32(h, 164, 4092)
+    put32(h, 4092, f2fs_crc32(h, 0, 4092, 0xF2F52010))
+    out: list[list[int]] = [h]
+    # compact data summary: nat journal (empty), sit journal, entries of the three data logs
+    cs: list[int] = [0] * (npages * BLK)
+    jo: int = 507
+    put16(cs, jo, 6)
+    l: int = 0
+    while l < 6:
+        sg: int = segno[l]
+        eo: int = jo + 2 + 78 * l
+        put32(cs, eo, sg)
+        ent: list[int] = [0] * 74
+        cnt: int = 0
+        if sg in sit:
+            cnt = sit[sg][1]
+        _sit_entry(ent, 0, l, cnt, p.mtime)
+        cs[eo + 4:eo + 78] = ent
+        l += 1
+    page: int = 0
+    written: int = 1014
+    j: int = 0
+    l = 0
+    while l < 3:
+        j = 0
+        while j < blkoff[l]:
+            v: int = s.ssa[segno[l]][j]
+            q: int = page * BLK + written
+            put32(cs, q, v & M32)
+            put16(cs, q + 5, (v >> 32) & 0xFFFF)
+            written += 7
+            if written + 7 > BLK - 5:
+                page += 1
+                written = 0
+            j += 1
+        l += 1
+    pg: int = 0
+    while pg < npages:
+        pgb: list[int] = cs[pg * BLK:(pg + 1) * BLK]
+        out.append(pgb)
+        pg += 1
+    l = 3
+    while l < 6:
+        nb: list[int] = [0] * BLK
+        j = 0
+        while j < blkoff[l]:
+            v2: int = s.ssa[segno[l]][j]
+            put32(nb, 7 * j, v2 & M32)
+            put16(nb, 7 * j + 5, (v2 >> 32) & 0xFFFF)
+            j += 1
+        nb[BLK - 5] = 1
+        out.append(nb)
+        l += 1
+    out.append(h)
+    return out
+
+
+def f2fs_write_image(p: F2fsPlan, data: DataSource, sink: ImageSink) -> None:
+    """Send the image to `sink`: file contents and nodes as they are placed,
+    then NAT, SIT, SSA, the checkpoint packs and the two superblocks. Only
+    blocks that hold something are written; `sink.finish(total)` is called
+    last with the image size. Raises ValueError when a file is shorter than planned."""
+    g: F2fsGeo = p.geo
+    s: _State = _State()
+    s.seed = f2fs_crc32(p.uuid, 0, 16, M32)
+    k: int = 0
+    while k < len(p.order):
+        _emit_inode(p, s, p.order[k], data, sink)
+        k += 1
+    # the current segments and the SIT
+    segno: list[int] = [0, 0, 0, 0, 0, 0]
+    blkoff: list[int] = [0, 0, 0, 0, 0, 0]
+    sit: dict[int, list[int]] = {}
+    l: int = 0
+    while l < 6:
+        c: int = s.cnt[l]
+        si: int = c // g.sec_blocks
+        while len(s.sections[l]) <= si:
+            if s.next_sec >= g.sec_count:
+                raise ValueError("f2fs: out of space for the current segments")
+            s.sections[l].append(s.next_sec)
+            s.next_sec += 1
+        w: int = c % g.sec_blocks
+        segno[l] = s.sections[l][si] * g.sps + w // BPS
+        blkoff[l] = w % BPS
+        if segno[l] not in s.ssa:
+            s.ssa[segno[l]] = [0] * BPS
+        sj: int = 0
+        while sj <= si:
+            blocks_in: int = g.sec_blocks
+            if sj == si:
+                blocks_in = w
+            sq: int = 0
+            while sq < g.sps:
+                cn: int = blocks_in - sq * BPS
+                if cn > BPS:
+                    cn = BPS
+                if cn < 0:
+                    cn = 0
+                sg: int = s.sections[l][sj] * g.sps + sq
+                if cn > 0 or sg == segno[l]:
+                    sit[sg] = [l, cn]
+                sq += 1
+            sj += 1
+        l += 1
+    used_segs: int = 0
+    for sk in sit:
+        used_segs += 1
+    free_segs: int = g.main_segs - used_segs
+    # NAT: reserved node and meta inodes, then every node
+    s.nat[1] = [1, 1]
+    s.nat[2] = [2, 1]
+    natb: dict[int, list[int]] = {}
+    for nid in s.nat:
+        bo: int = nid // NAT_PER_BLK
+        if bo not in natb:
+            natb[bo] = [0] * BLK
+        e: list[int] = s.nat[nid]
+        q: int = (nid % NAT_PER_BLK) * 9
+        put32(natb[bo], q + 1, e[0])
+        put32(natb[bo], q + 5, e[1])
+    for bo2 in natb:
+        a: int = g.nat_blk + (bo2 // BPS) * 2 * BPS + bo2 % BPS
+        sink.write(a * BLK, natb[bo2])
+    # SIT
+    sitb: dict[int, list[int]] = {}
+    for sg2 in sit:
+        sbk: int = sg2 // SIT_PER_BLK
+        if sbk not in sitb:
+            sitb[sbk] = [0] * BLK
+        _sit_entry(sitb[sbk], (sg2 % SIT_PER_BLK) * 74, sit[sg2][0], sit[sg2][1], p.mtime)
+    for sbk2 in sitb:
+        sink.write((g.sit_blk + sbk2) * BLK, sitb[sbk2])
+    # SSA: one block per used segment
+    for sg3 in s.ssa:
+        b: list[int] = [0] * BLK
+        j: int = 0
+        ents: list[int] = s.ssa[sg3]
+        while j < BPS:
+            v: int = ents[j]
+            put32(b, 7 * j, v & M32)
+            put16(b, 7 * j + 5, (v >> 32) & 0xFFFF)
+            j += 1
+        if sg3 in sit and sit[sg3][0] >= LOG_HOT_NODE:
+            b[BLK - 5] = 1
+        sink.write((g.ssa_blk + sg3) * BLK, b)
+    # checkpoint: two packs, the second one is newer
+    pack1: list[list[int]] = _cp_blocks(p, s, segno, blkoff, sit, free_segs, CP_VER - 1)
+    pack2: list[list[int]] = _cp_blocks(p, s, segno, blkoff, sit, free_segs, CP_VER)
+    j2: int = 0
+    while j2 < len(pack1):
+        sink.write((g.cp_blk + j2) * BLK, pack1[j2])
+        sink.write((g.cp_blk + BPS + j2) * BLK, pack2[j2])
+        j2 += 1
+    # superblock, twice
+    sb: list[int] = _superblock(p)
+    sink.write(0, sb)
+    sink.write(BLK, sb)
+    sink.finish(p.total_bytes)
+
+
+def _superblock(p: F2fsPlan) -> list[int]:
+    g: F2fsGeo = p.geo
+    b: list[int] = [0] * BLK
+    o: int = 1024
+    put32(b, o, 0xF2F52010)
+    put16(b, o + 4, 1)
+    put16(b, o + 6, 0)
+    put32(b, o + 8, 9)
+    put32(b, o + 12, 3)
+    put32(b, o + 16, 12)
+    put32(b, o + 20, 9)
+    put32(b, o + 24, g.sps)
+    put32(b, o + 28, 1)
+    put32(b, o + 32, 3068)
+    put64(b, o + 36, g.total_blocks)
+    put32(b, o + 44, g.sec_count)
+    put32(b, o + 48, g.segment_count)
+    put32(b, o + 52, g.ckpt_segs)
+    put32(b, o + 56, g.sit_segs)
+    put32(b, o + 60, g.nat_segs)
+    put32(b, o + 64, g.ssa_segs)
+    put32(b, o + 68, g.main_segs)
+    put32(b, o + 72, g.seg0)
+    put32(b, o + 76, g.cp_blk)
+    put32(b, o + 80, g.sit_blk)
+    put32(b, o + 84, g.nat_blk)
+    put32(b, o + 88, g.ssa_blk)
+    put32(b, o + 92, g.main_blk)
+    put32(b, o + 96, 3)
+    put32(b, o + 100, 1)
+    put32(b, o + 104, 2)
+    j: int = 0
+    while j < 16:
+        b[o + 108 + j] = p.uuid[j]
+        j += 1
+    k: int = 0
+    n: int = 0
+    for ch in p.label:
+        cp: int = ord(ch)
+        if n >= 511:
+            break
+        if cp >= 0x10000:
+            cp -= 0x10000
+            put16(b, o + 124 + 2 * n, 0xD800 | (cp >> 10))
+            n += 1
+            put16(b, o + 124 + 2 * n, 0xDC00 | (cp & 0x3FF))
+        else:
+            put16(b, o + 124 + 2 * n, cp)
+        n += 1
+        k += 1
+    ver: list[int] = _utf8("tigr_f2fs 0.2.0")
+    j = 0
+    while j < len(ver):
+        b[o + 1668 + j] = ver[j]
+        b[o + 1924 + j] = ver[j]
+        j += 1
+    put32(b, o + 2180, FEATURE_WRITTEN)
+    put32(b, o + 3068, f2fs_crc32(b, o, 3068, 0xF2F52010))
+    return b
+
+
+def f2fs_build(entries: list[F2fsSpec], data: DataSource, params: F2fsParams) -> list[int]:
+    """Plan and build a whole image in memory (small images and tests)."""
+    plan: F2fsPlan = f2fs_plan(entries, params, data)
+    sink: MemSink = MemSink()
+    f2fs_write_image(plan, data, sink)
+    return sink.data

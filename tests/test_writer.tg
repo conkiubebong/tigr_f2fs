@@ -1,0 +1,645 @@
+"""Tests for the F2FS writer (f2fs.writer, f2fs.files pack, f2fs.check).
+
+There is no F2FS tool or kernel here, so the images are verified three ways:
+the reader of this module (extract(pack(x)) == x), the structural checker
+`f2fs_check` (checksums, NAT/SIT/SSA consistency, counters, no overlapping
+blocks, directory hashing) and mutation tests (every kind of corruption must
+be reported by the checker). It does NOT prove that Linux mounts the images.
+"""
+
+import tigrfs_windows as fs
+from f2fs import F2fsImage, F2fsInode, F2fsEntry, F2fsXattr, f2fs_open, f2fs_walk, f2fs_inode, f2fs_read_data, f2fs_read_dir
+from f2fs import f2fs_lookup, f2fs_xattrs, f2fs_crc32, f2fs_block_addr, le32, _nat_lookup
+from f2fs.writer import F2fsSpec, F2fsParams, F2fsPlan, F2fsGeo, DataSource, MemData, MemSink, f2fs_plan, f2fs_write_image, f2fs_build, f2fs_dentry_hash, f2fs_parse_manifest
+from f2fs.files import FileSink, DirData, f2fs_file_extract, f2fs_file_pack, f2fs_file_plan
+from f2fs.check import f2fs_check
+
+
+class Test:
+    passed: int
+    failed: int
+
+    def __init__(self) -> None:
+        self.passed = 0
+        self.failed = 0
+
+    def ok(self, value: bool, name: str) -> None:
+        if value:
+            self.passed += 1
+        else:
+            self.failed += 1
+            print("FAIL " + name)
+
+
+t: Test = Test()
+work: str = fs.path_join(fs.temp_dir(), "tigr_f2fs_test_writer")
+if fs.exists(work):
+    fs.remove_all(work)
+fs.create_dir_all(work)
+
+
+def txt(s: str) -> list[int]:
+    out: list[int] = []
+    for ch in s:
+        out.append(ord(ch))
+    return out
+
+
+class PatData(DataSource):
+    """Generated contents: byte i of a file is ((i * 7 + seed) % 251) + 1 (never zero)."""
+    sizes: dict[str, int]
+    seeds: dict[str, int]
+
+    def __init__(self) -> None:
+        self.sizes = {}
+        self.seeds = {}
+
+    def add(self, path: str, size: int, seed: int) -> None:
+        self.sizes[path] = size
+        self.seeds[path] = seed
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        end: int = off + n
+        if end > self.sizes[path]:
+            end = self.sizes[path]
+        out: list[int] = []
+        seed: int = self.seeds[path]
+        i: int = off
+        while i < end:
+            out.append(((i * 7 + seed) % 251) + 1)
+            i += 1
+        return out
+
+
+class SparseGen(DataSource):
+    """One huge sparse file: only the listed blocks hold data."""
+    marks: dict[int, bool]
+    order: list[int]
+    size: int
+
+    def __init__(self, blocks: list[int], size: int) -> None:
+        self.marks = {}
+        self.order = blocks
+        self.size = size
+        for b in blocks:
+            self.marks[b] = True
+
+    def fill(self, b: int, i: int) -> int:
+        return ((b * 13 + i) % 251) + 1
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        end: int = off + n
+        if end > self.size:
+            end = self.size
+        out: list[int] = [0] * (end - off)
+        b: int = off // 4096
+        while b * 4096 < end:
+            if b in self.marks:
+                i: int = 0
+                while i < 4096:
+                    p: int = b * 4096 + i
+                    if p >= off and p < end:
+                        out[p - off] = self.fill(b, i)
+                    i += 1
+            b += 1
+        return out
+
+    def data_runs(self, path: str, size: int) -> list[int]:
+        runs: list[int] = []
+        for b in self.order:
+            runs.append(b)
+            runs.append(1)
+        return runs
+
+
+def sp(path: str, kind: str, mode: int, size: int = 0) -> F2fsSpec:
+    s: F2fsSpec = F2fsSpec()
+    s.path = path
+    s.kind = kind
+    s.mode = mode
+    s.size = size
+    s.uid = 1000
+    s.gid = 2000
+    s.mtime = 1700000000 + len(path)
+    return s
+
+
+def write_image(plan: F2fsPlan, data: DataSource, name: str) -> str:
+    path: str = fs.path_join(work, name)
+    f2fs_write_image(plan, data, FileSink(path))
+    return path
+
+
+def hex_of(d: list[int]) -> str:
+    digits: str = "0123456789abcdef"
+    s: str = ""
+    for b in d:
+        s += digits[(b >> 4) & 15] + digits[b & 15]
+    return s
+
+
+def same_content(img: F2fsImage, ino: int, data: DataSource, path: str, size: int) -> bool:
+    v: F2fsInode = f2fs_inode(img, ino)
+    if v.size != size:
+        return False
+    pos: int = 0
+    while pos < size:
+        want: int = size - pos
+        if want > 1048576:
+            want = 1048576
+        a: list[int] = f2fs_read_data(img, v, pos, want)
+        b: list[int] = data.read(path, pos, want)
+        if a != b:
+            return False
+        pos += want
+    return True
+
+
+def verify(name: str, plan: F2fsPlan, path: str, specs: list[F2fsSpec], data: DataSource, contents: bool) -> F2fsImage:
+    probs: list[str] = f2fs_check(path)
+    t.ok(len(probs) == 0, name + ": f2fs_check is clean")
+    for m in probs:
+        print("   check: " + m)
+    img: F2fsImage = f2fs_open(path)
+    t.ok(fs.file_size(path) == plan.total_bytes, name + ": file size is the planned size")
+    t.ok(img.valid_node_count == plan.nodes and img.valid_inode_count == plan.inodes, name + ": checkpoint counters match the plan")
+    ents: list[F2fsEntry] = f2fs_walk(img)
+    emap: dict[str, int] = {}
+    k: int = 0
+    while k < len(ents):
+        emap[ents[k].path] = k
+        k += 1
+    t.ok(len(ents) == len(plan.specs), name + ": entry count " + str(len(ents)) + " vs " + str(len(plan.specs)))
+    first_ino: dict[str, int] = {}
+    for s in specs:
+        pth: str = s.path
+        if pth == ".":
+            pth = ""
+        if pth not in emap:
+            t.ok(False, name + ": missing " + s.path)
+            continue
+        e: F2fsEntry = ents[emap[pth]]
+        good: bool = e.kind == s.kind
+        good = good and (e.mode & 4095) == (s.mode & 4095)
+        good = good and e.uid == s.uid and e.gid == s.gid and e.mtime == s.mtime
+        if s.kind == "symlink":
+            good = good and e.target == s.target and e.size == len(txt(s.target))
+        if s.kind == "chr" or s.kind == "blk":
+            good = good and e.rdevmajor == s.rdev_major and e.rdevminor == s.rdev_minor
+        if s.selinux != "":
+            good = good and e.selinux == s.selinux
+        if s.caps != "":
+            good = good and e.caps == s.caps
+        if s.kind == "file" and s.link_of == "":
+            good = good and e.size == s.size
+        t.ok(good, name + ": metadata of " + s.path)
+        if s.kind == "file":
+            src: str = s.path
+            if s.link_of != "":
+                src = s.link_of
+                t.ok(e.ino == ents[emap[s.link_of]].ino and e.nlink >= 2, name + ": hard link " + s.path)
+            if contents:
+                t.ok(same_content(img, e.ino, data, src, e.size), name + ": content of " + s.path)
+        if len(s.xattrs) > 0:
+            got: list[F2fsXattr] = f2fs_xattrs(img, f2fs_inode(img, e.ino))
+            for want in s.xattrs:
+                found: bool = False
+                for g in got:
+                    if g.name == want.name and g.value == want.value:
+                        found = True
+                t.ok(found, name + ": xattr " + want.name + " of " + s.path)
+    return img
+
+
+def files_equal(a: str, b: str) -> bool:
+    n: int = fs.file_size(a)
+    if n != fs.file_size(b):
+        return False
+    pos: int = 0
+    while pos < n:
+        want: int = n - pos
+        if want > 4194304:
+            want = 4194304
+        x: list[int] = fs.read_range(a, pos, want)
+        y: list[int] = fs.read_range(b, pos, want)
+        if x != y:
+            return False
+        pos += want
+    return True
+
+
+def xattr(s: F2fsSpec, name: str, value: list[int]) -> None:
+    x: F2fsXattr = F2fsXattr()
+    x.name = name
+    x.value = value
+    s.xattrs.append(x)
+
+
+# ------------------------------------------------------------------ 1. a typical tree
+specs1: list[F2fsSpec] = []
+md1: MemData = MemData()
+pd1: PatData = PatData()
+
+
+class Mixed(DataSource):
+    mem: MemData
+    pat: PatData
+
+    def __init__(self, a: MemData, b: PatData) -> None:
+        self.mem = a
+        self.pat = b
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        if path in self.pat.sizes:
+            return self.pat.read(path, off, n)
+        return self.mem.read(path, off, n)
+
+
+mix1: Mixed = Mixed(md1, pd1)
+specs1.append(sp(".", "dir", 493))
+specs1.append(sp("system", "dir", 493))
+specs1.append(sp("system/etc", "dir", 493))
+hosts: F2fsSpec = sp("system/etc/hosts", "file", 420, 9)
+hosts.selinux = "u:object_r:system_file:s0"
+specs1.append(hosts)
+md1.add("system/etc/hosts", txt("127.0.0.1"))
+specs1.append(sp("system/bin", "dir", 493))
+sh: F2fsSpec = sp("system/bin/sh", "file", 2541, 5000)
+sh.selinux = "u:object_r:shell_exec:s0"
+sh.caps = "010000020000000000000000000000000000000000000000"
+specs1.append(sh)
+pd1.add("system/bin/sh", 5000, 3)
+sh2: F2fsSpec = sp("system/bin/sh2", "file", 2541, 5000)
+sh2.mtime = sh.mtime
+sh2.link_of = "system/bin/sh"
+specs1.append(sh2)
+ln1: F2fsSpec = sp("system/bin/ls", "symlink", 511)
+ln1.target = "toolbox"
+specs1.append(ln1)
+ln2: F2fsSpec = sp("system/long", "symlink", 511)
+ln2.target = "a" * 3900
+specs1.append(ln2)
+specs1.append(sp("system/lib", "dir", 493))
+specs1.append(sp("system/lib/big.so", "file", 420, 3 * 1048576 + 123))
+pd1.add("system/lib/big.so", 3 * 1048576 + 123, 9)
+specs1.append(sp("dev", "dir", 493))
+nul: F2fsSpec = sp("dev/null", "chr", 438)
+nul.rdev_major = 1
+nul.rdev_minor = 3
+specs1.append(nul)
+bigdev: F2fsSpec = sp("dev/bigdev", "blk", 432)
+bigdev.rdev_major = 300
+bigdev.rdev_minor = 70000
+specs1.append(bigdev)
+specs1.append(sp("dev/fifo", "fifo", 384))
+specs1.append(sp("dev/sock", "sock", 384))
+specs1.append(sp("data", "dir", 1023))
+xa: F2fsSpec = sp("data/x", "file", 420, 20)
+xa.selinux = "u:object_r:app_data_file:s0:c512,c768"
+xattr(xa, "user.big", txt("v" * 1200))
+xattr(xa, "user.small", txt("1"))
+specs1.append(xa)
+md1.add("data/x", txt("twenty bytes of text"))
+xb: F2fsSpec = sp("data/y", "file", 420, 6000)
+xattr(xb, "user.a", txt("aaaa"))
+xattr(xb, "trusted.b", [0, 1, 2, 3, 255])
+specs1.append(xb)
+pd1.add("data/y", 6000, 5)
+xd: F2fsSpec = sp("data/dir_with_xattr", "dir", 493)
+xd.selinux = "u:object_r:system_data_file:s0"
+specs1.append(xd)
+vn: str = "t" + chr(0x1ec7) + "p-m" + chr(0x1edb) + "i.txt"
+viet: F2fsSpec = sp("data/" + vn, "file", 420, 4)
+specs1.append(viet)
+md1.add("data/" + vn, txt("viet"))
+longname: str = "n" * 255
+specs1.append(sp("data/" + longname, "file", 420, 0))
+specs1.append(sp("data/empty_dir", "dir", 448))
+suid: F2fsSpec = sp("data/suid", "file", 2541 + 2048, 3700)
+specs1.append(suid)
+pd1.add("data/suid", 3700, 11)
+deep: str = "deep"
+dk: int = 0
+while dk < 40:
+    specs1.append(sp(deep, "dir", 493))
+    deep += "/d" + str(dk)
+    dk += 1
+specs1.append(sp(deep + "/leaf", "file", 420, 1))
+md1.add(deep + "/leaf", [65])
+sticky: F2fsSpec = sp("tmp", "dir", 1023 + 512)
+specs1.append(sticky)
+specs1.append(sp("zeros.bin", "file", 420, 3 * 4096 + 17))
+
+p1: F2fsParams = F2fsParams()
+p1.label = "tigr-test"
+# zeros.bin is all zero: give it its own source
+zs: MemData = MemData()
+
+
+class ZeroAware(DataSource):
+    base: Mixed
+
+    def __init__(self, b: Mixed) -> None:
+        self.base = b
+
+    def read(self, path: str, off: int, n: int) -> list[int]:
+        if path == "zeros.bin":
+            end: int = off + n
+            if end > 3 * 4096 + 17:
+                end = 3 * 4096 + 17
+            return [0] * (end - off)
+        return self.base.read(path, off, n)
+
+
+za1: ZeroAware = ZeroAware(mix1)
+plan1: F2fsPlan = f2fs_plan(specs1, p1, za1)
+t.ok(plan1.inodes > 40, "plan counts inodes")
+t.ok(plan1.geo.main_segs > 0 and plan1.total_bytes == (plan1.geo.seg0 + plan1.geo.segment_count * 512) * 4096, "plan total size follows the geometry")
+img1path: str = write_image(plan1, za1, "tree.img")
+img1: F2fsImage = verify("tree", plan1, img1path, specs1, za1, True)
+t.ok(img1.volume_name == "tigr-test", "label is stored")
+t.ok(img1.feature == 0x968, "feature flags are 0x968 (extra_attr, inode_checksum, flexible_inline_xattr, inode_crtime, sb_checksum)")
+z1: F2fsInode = f2fs_inode(img1, f2fs_lookup(img1, "/zeros.bin"))
+t.ok(f2fs_block_addr(img1, z1, 0) == 0 and f2fs_block_addr(img1, z1, 2) == 0, "all-zero blocks are holes")
+t.ok((f2fs_inode(img1, f2fs_lookup(img1, "/system/etc/hosts")).inline & 2) != 0, "small file is stored inline")
+t.ok((f2fs_inode(img1, f2fs_lookup(img1, "/system/bin/sh")).inline & 2) == 0, "5000 byte file is not inline")
+t.ok((f2fs_inode(img1, f2fs_lookup(img1, "/system/etc")).inline & 4) != 0, "small directory has inline dentries")
+t.ok(f2fs_inode(img1, f2fs_lookup(img1, "/data/x")).xattr_nid != 0, "big xattr goes to a xattr node")
+
+# the same tree without inline forms
+p1b: F2fsParams = F2fsParams()
+p1b.inline_data = False
+p1b.inline_dentry = False
+p1b.label = "plain"
+plan1b: F2fsPlan = f2fs_plan(specs1, p1b, za1)
+img1bpath: str = write_image(plan1b, za1, "tree_plain.img")
+img1b: F2fsImage = verify("tree-plain", plan1b, img1bpath, specs1, za1, True)
+t.ok((f2fs_inode(img1b, f2fs_lookup(img1b, "/system/etc")).inline & 4) == 0, "no inline dentry when switched off")
+t.ok(plan1b.valid_blocks > plan1.valid_blocks, "plain blocks use more blocks than inline forms")
+
+# sections of two segments, fixed size, extra space
+p1c: F2fsParams = F2fsParams()
+p1c.segs_per_sec = 2
+p1c.total_bytes = 160 * 1048576
+p1c.label = "sec2"
+plan1c: F2fsPlan = f2fs_plan(specs1, p1c, za1)
+img1cpath: str = write_image(plan1c, za1, "tree_sec2.img")
+img1c: F2fsImage = verify("tree-sec2", plan1c, img1cpath, specs1, za1, False)
+t.ok(img1c.segs_per_sec == 2 and fs.file_size(img1cpath) == 160 * 1048576, "two segments per section, fixed size")
+p1d: F2fsParams = F2fsParams()
+p1d.extra_bytes = 64 * 1048576
+plan1d: F2fsPlan = f2fs_plan(specs1, p1d, za1)
+t.ok(plan1d.total_bytes >= plan1.total_bytes + 62 * 1048576, "extra_bytes adds free space")
+
+# ------------------------------------------------------------------ 2. a directory with many files
+specs2: list[F2fsSpec] = []
+md2: MemData = MemData()
+specs2.append(sp(".", "dir", 493))
+specs2.append(sp("many", "dir", 493))
+specs2.append(sp("many/sub", "dir", 493))
+n2: int = 1300
+k2: int = 0
+while k2 < n2:
+    nm: str = "file_" + str(k2 * 7919 % 100003)
+    specs2.append(sp("many/" + nm, "file", 420, len(nm)))
+    md2.add("many/" + nm, txt(nm))
+    if k2 % 50 == 0:
+        specs2.append(sp("many/sub/" + nm, "file", 420, 2))
+        md2.add("many/sub/" + nm, [k2 & 255, 1])
+    k2 += 1
+p2: F2fsParams = F2fsParams()
+plan2: F2fsPlan = f2fs_plan(specs2, p2, md2)
+img2path: str = write_image(plan2, md2, "many.img")
+img2: F2fsImage = verify("many", plan2, img2path, specs2, md2, True)
+many_v: F2fsInode = f2fs_inode(img2, f2fs_lookup(img2, "/many"))
+t.ok((many_v.inline & 4) == 0 and many_v.size >= 4096 * 6, "1300 entries need several dentry blocks (size " + str(many_v.size) + ")")
+t.ok(len(f2fs_read_dir(img2, many_v)) == n2 + 1, "all entries are listed")
+t.ok(plan2.next_nid > 1300, "node ids pass the first NAT block")
+t.ok(f2fs_dentry_hash([46]) == 0 and f2fs_dentry_hash([46, 46]) == 0, "hash of . and ..")
+t.ok(f2fs_dentry_hash(txt("abc")) != f2fs_dentry_hash(txt("abd")) and f2fs_dentry_hash(txt("abc")) <= 4294967295, "hash differs")
+
+# ------------------------------------------------------------------ 3. file sizes around every boundary
+specs3: list[F2fsSpec] = []
+pd3: PatData = PatData()
+specs3.append(sp(".", "dir", 493))
+sizes3: list[int] = [0, 1, 3663, 3664, 3665, 4095, 4096, 4097, 917 * 4096, 917 * 4096 + 1, (917 + 1018) * 4096 + 5, (917 + 2036) * 4096, (917 + 2036) * 4096 + 1, (917 + 2036 + 1018 * 2) * 4096 + 7]
+k3: int = 0
+while k3 < len(sizes3):
+    pn: str = "s" + str(k3) + "_" + str(sizes3[k3])
+    specs3.append(sp(pn, "file", 420, sizes3[k3]))
+    pd3.add(pn, sizes3[k3], k3 + 1)
+    k3 += 1
+plan3: F2fsPlan = f2fs_plan(specs3, F2fsParams(), pd3)
+img3path: str = write_image(plan3, pd3, "sizes.img")
+img3: F2fsImage = verify("sizes", plan3, img3path, specs3, pd3, True)
+t.ok((f2fs_inode(img3, f2fs_lookup(img3, "/s3_3664")).inline & 2) != 0 and (f2fs_inode(img3, f2fs_lookup(img3, "/s4_3665")).inline & 2) == 0, "inline data up to 3664 bytes")
+t.ok(f2fs_inode(img3, f2fs_lookup(img3, "/s12_" + str((917 + 2036) * 4096 + 1))).nids[2] != 0, "a 12 MiB file uses an indirect node")
+
+# ------------------------------------------------------------------ 4. a huge sparse file (all node levels)
+marks4: list[int] = [0, 5, 916, 917, 1934, 1935, 2952, 2953, 1000000, 1038676, 1038677, 1500000, 2074000, 2200000, 3000000, 500000000]
+huge: int = 500000001 * 4096 - 11
+gen4: SparseGen = SparseGen(marks4, huge)
+specs4: list[F2fsSpec] = []
+specs4.append(sp(".", "dir", 493))
+specs4.append(sp("huge.bin", "file", 420, huge))
+plan4: F2fsPlan = f2fs_plan(specs4, F2fsParams(), gen4)
+img4path: str = write_image(plan4, gen4, "huge.img")
+probs4: list[str] = f2fs_check(img4path)
+t.ok(len(probs4) == 0, "huge sparse file: f2fs_check is clean")
+for m4 in probs4:
+    print("   check: " + m4)
+img4: F2fsImage = f2fs_open(img4path)
+v4: F2fsInode = f2fs_inode(img4, f2fs_lookup(img4, "/huge.bin"))
+t.ok(v4.size == huge and v4.nids[4] != 0 and v4.nids[3] != 0 and v4.nids[2] != 0, "huge file uses direct, indirect and double indirect nodes")
+t.ok(plan4.data_blocks == len(marks4), "only the marked blocks take space")
+good4: bool = True
+for b4 in marks4:
+    ln4: int = 4096
+    if b4 * 4096 + ln4 > huge:
+        ln4 = huge - b4 * 4096
+    a4: list[int] = f2fs_read_data(img4, v4, b4 * 4096, ln4)
+    c4: list[int] = gen4.read("huge.bin", b4 * 4096, ln4)
+    if a4 != c4:
+        good4 = False
+t.ok(good4, "huge file: marked blocks read back")
+t.ok(f2fs_read_data(img4, v4, 7 * 4096, 4096) == [0] * 4096 and f2fs_read_data(img4, v4, 1200000 * 4096, 8192) == [0] * 8192, "huge file: holes read as zeros")
+fs.remove_file(img4path)
+
+# ------------------------------------------------------------------ 5. folder -> image -> folder -> image -> folder
+src5: str = fs.path_join(work, "src5")
+fs.create_dir_all(fs.path_join(src5, "rootfs\\etc"))
+fs.create_dir_all(fs.path_join(src5, "rootfs\\bin"))
+fs.write_text(fs.path_join(src5, "rootfs\\etc\\hosts"), "127.0.0.1 localhost\n")
+fs.write_file(fs.path_join(src5, "rootfs\\bin\\tool"), [7] * 9000)
+fs.write_text(fs.path_join(src5, "rootfs\\new_unlisted.txt"), "not in the manifest")
+man5: str = "magic=f2fs\nvolume=roundtrip\nuuid=00112233445566778899aabbccddeeff\n"
+man5 += "dir\t16877\t0\t0\t1700000000\t0\t3\t4\t0\t0\t.\t\t\t\n"
+man5 += "dir\t16877\t1000\t1000\t1700000001\t0\t4\t2\t0\t0\tetc\t\tu:object_r:system_file:s0\t\n"
+man5 += "file\t33188\t1000\t1000\t1700000002\t20\t5\t1\t0\t0\tetc/hosts\t\tu:object_r:system_file:s0\t\n"
+man5 += "dir\t16877\t0\t2000\t1700000003\t0\t6\t2\t0\t0\tbin\t\t\t\n"
+man5 += "file\t33261\t0\t2000\t1700000004\t9000\t7\t2\t0\t0\tbin/tool\t\t\t0100000200000000000000000000000000000000\n"
+man5 += "file\t33261\t0\t2000\t1700000004\t9000\t7\t2\t0\t0\tbin/tool2\t\t\t0100000200000000000000000000000000000000\n"
+man5 += "symlink\t41471\t0\t0\t1700000005\t5\t8\t1\t0\t0\tbin/link\t../etc\t\t\n"
+man5 += "chr\t8630\t0\t0\t1700000006\t0\t9\t1\t5\t7\tbin/chr\t\t\t\n"
+fs.write_text(fs.path_join(src5, "f2fs.txt"), man5)
+img5: str = fs.path_join(work, "pack5.img")
+plan5: F2fsPlan = f2fs_file_pack(src5, img5)
+t.ok(len(f2fs_check(img5)) == 0, "folder pack: f2fs_check is clean")
+out5: str = fs.path_join(work, "out5")
+n5: int = f2fs_file_extract(img5, out5)
+t.ok(n5 == 9, "extract lists every entry plus the unlisted file (" + str(n5) + ")")
+m5: str = fs.read_text(fs.path_join(out5, "f2fs.txt"))
+t.ok(m5.find("volume=roundtrip") >= 0 and m5.find("uuid=00112233445566778899aabbccddeeff") >= 0, "volume name and uuid survive")
+t.ok(m5.find("bin/link\t../etc\t") >= 0, "symlink target survives")
+t.ok(m5.find("\t5\t7\tbin/chr") >= 0, "device numbers survive")
+t.ok(m5.find("0100000200000000000000000000000000000000") >= 0 and m5.find("u:object_r:system_file:s0") >= 0, "capabilities and SELinux labels survive")
+t.ok(fs.read_text(fs.path_join(out5, "rootfs\\etc\\hosts")) == "127.0.0.1 localhost\n", "file content survives")
+t.ok(len(fs.read_file(fs.path_join(out5, "rootfs\\bin\\tool"))) == 9000, "second file content survives")
+t.ok(fs.read_text(fs.path_join(out5, "rootfs\\new_unlisted.txt")) == "not in the manifest", "an unlisted file in rootfs is added")
+t.ok(m5.find("new_unlisted.txt") >= 0, "unlisted file is in the manifest")
+img5b: str = fs.path_join(work, "pack5b.img")
+f2fs_file_pack(out5, img5b)
+t.ok(len(f2fs_check(img5b)) == 0, "second pack: f2fs_check is clean")
+out5b: str = fs.path_join(work, "out5b")
+f2fs_file_extract(img5b, out5b)
+t.ok(fs.read_text(fs.path_join(out5b, "f2fs.txt")) == m5, "extract(pack(extract(pack(x)))) has the same manifest")
+t.ok(files_equal(img5, img5b), "packing the extracted folder gives the same image bytes")
+dup5: F2fsImage = f2fs_open(img5)
+tool_ino: int = f2fs_lookup(dup5, "/bin/tool")
+t.ok(tool_ino == f2fs_lookup(dup5, "/bin/tool2") and f2fs_inode(dup5, tool_ino).links == 2, "hard links share an inode")
+
+# ------------------------------------------------------------------ 6. more than 55 segments in use (second SIT block)
+specs6: list[F2fsSpec] = []
+pd6: PatData = PatData()
+specs6.append(sp(".", "dir", 493))
+specs6.append(sp("blob", "file", 420, 118 * 1048576))
+pd6.add("blob", 118 * 1048576, 17)
+p6: F2fsParams = F2fsParams()
+plan6: F2fsPlan = f2fs_plan(specs6, p6, pd6)
+img6path: str = write_image(plan6, pd6, "blob.img")
+probs6: list[str] = f2fs_check(img6path)
+t.ok(len(probs6) == 0, "118 MiB file: f2fs_check is clean")
+for m6 in probs6:
+    print("   check: " + m6)
+img6: F2fsImage = f2fs_open(img6path)
+t.ok(plan6.geo.main_segs > 56, "more than 55 main segments (second SIT block in use): " + str(plan6.geo.main_segs))
+v6: F2fsInode = f2fs_inode(img6, f2fs_lookup(img6, "/blob"))
+t.ok(f2fs_read_data(img6, v6, 100 * 1048576 + 5, 5000) == pd6.read("blob", 100 * 1048576 + 5, 5000), "118 MiB file: data far into the image reads back")
+fs.remove_file(img6path)
+
+# ------------------------------------------------------------------ 7. mutations: the checker must see every corruption
+g: F2fsGeo = plan1.geo
+
+
+def flip(path: str, off: int) -> None:
+    b: list[int] = fs.read_range(path, off, 1)
+    b[0] = b[0] ^ 0x5A
+    fs.write_range(path, off, b)
+
+
+def reseal_cp(path: str, base: int) -> None:
+    h: list[int] = fs.read_range(path, base * 4096, 4096)
+    total: int = le32(h, 136)
+    c: int = f2fs_crc32(h, 0, 4092, 0xF2F52010)
+    h[4092] = c & 255
+    h[4093] = (c >> 8) & 255
+    h[4094] = (c >> 16) & 255
+    h[4095] = (c >> 24) & 255
+    fs.write_range(path, base * 4096, h)
+    fs.write_range(path, (base + total - 1) * 4096, h)
+
+
+def corrupt(label: str, off: int, again: bool, path: str = img1path) -> None:
+    flip(path, off)
+    r: list[str] = f2fs_check(path, 5)
+    t.ok(len(r) > 0, "mutation detected: " + label)
+    flip(path, off)
+    if again:
+        r2: list[str] = f2fs_check(path, 5)
+        t.ok(len(r2) == 0, "restored image is clean again after " + label)
+
+
+t.ok(len(f2fs_check(img1path)) == 0, "mutation base image is clean")
+corrupt("superblock uuid byte (sb checksum)", 1024 + 110, True)
+corrupt("second superblock copy", 4096 + 1024 + 2000, False)
+corrupt("checkpoint header (crc)", (g.cp_blk + 512) * 4096 + 40, True)
+corrupt("checkpoint bitmap byte", (g.cp_blk + 512) * 4096 + 200, False)
+root_nat: list[int] = _nat_lookup(img1, 3)
+corrupt("root inode (checksum)", root_nat[1] * 4096 + 50, True)
+corrupt("root inode footer nid", root_nat[1] * 4096 + 4072, False)
+hosts_nat: list[int] = _nat_lookup(img1, f2fs_lookup(img1, "/system/etc/hosts"))
+corrupt("inline data of an inode (checksum)", hosts_nat[1] * 4096 + 392, False)
+corrupt("NAT address", g.nat_blk * 4096 + 3 * 9 + 5, False)
+corrupt("NAT inode number", g.nat_blk * 4096 + 4 * 9 + 1, False)
+seg_of_root: int = (root_nat[1] - g.main_blk) // 512
+corrupt("SIT valid map", (g.sit_blk + seg_of_root // 55) * 4096 + (seg_of_root % 55) * 74 + 2, False)
+corrupt("SIT block count", (g.sit_blk + seg_of_root // 55) * 4096 + (seg_of_root % 55) * 74, False)
+corrupt("SSA entry", (g.ssa_blk + seg_of_root) * 4096 + 7 * ((root_nat[1] - g.main_blk) % 512), False)
+corrupt("SSA footer type", (g.ssa_blk + seg_of_root) * 4096 + 4091, False)
+many_blk: int = f2fs_block_addr(img2, many_v, 0)
+corrupt("dentry hash", many_blk * 4096 + 30 + 11 * 2, True, img2path)
+corrupt("dentry name", many_blk * 4096 + 30 + 214 * 11 + 8 * 2, True, img2path)
+# a wrong counter in a correctly sealed checkpoint
+cp_new: int = g.cp_blk + 512
+hdr: list[int] = fs.read_range(img1path, cp_new * 4096, 4096)
+flip(img1path, cp_new * 4096 + 16)
+reseal_cp(img1path, cp_new)
+t.ok(len(f2fs_check(img1path, 5)) > 0, "mutation detected: valid_block_count in a sealed checkpoint")
+fs.write_range(img1path, cp_new * 4096, hdr)
+fs.write_range(img1path, (cp_new + le32(hdr, 136) - 1) * 4096, hdr)
+t.ok(len(f2fs_check(img1path)) == 0, "checkpoint restored")
+
+# ------------------------------------------------------------------ 8. refusals
+bad8: bool = False
+try:
+    bs8: list[F2fsSpec] = []
+    bs8.append(sp("../evil", "file", 420, 1))
+    f2fs_plan(bs8, F2fsParams(), md1)
+except ValueError:
+    bad8 = True
+t.ok(bad8, "an unsafe path is refused")
+bad9: bool = False
+try:
+    bs9: list[F2fsSpec] = []
+    bs9.append(sp("a", "file", 420, 1))
+    bs9.append(sp("a", "file", 420, 1))
+    f2fs_plan(bs9, F2fsParams(), md1)
+except ValueError:
+    bad9 = True
+t.ok(bad9, "a duplicate path is refused")
+bad10: bool = False
+try:
+    p10: F2fsParams = F2fsParams()
+    p10.total_bytes = 20 * 1048576
+    f2fs_plan(specs1, p10, za1)
+except ValueError:
+    bad10 = True
+t.ok(bad10, "a fixed size that is too small is refused")
+bad11: bool = False
+try:
+    f2fs_parse_manifest("magic=ext4\n")
+except ValueError:
+    bad11 = True
+t.ok(bad11, "a wrong manifest is refused")
+bad12: bool = False
+try:
+    f2fs_parse_manifest("magic=f2fs\nencrypted\t16877\t0\t0\t0\t0\t3\t2\t0\t0\tx\t\t\t\n")
+except ValueError:
+    bad12 = True
+t.ok(bad12, "an encrypted item in the manifest is refused")
+bad13: bool = False
+try:
+    bs13: list[F2fsSpec] = []
+    bs13.append(sp("f", "file", 420, 9))
+    md13: MemData = MemData()
+    md13.add("f", [1, 2, 3])
+    pl13: F2fsPlan = f2fs_plan(bs13, F2fsParams(), md13)
+    f2fs_write_image(pl13, md13, MemSink())
+except ValueError:
+    bad13 = True
+t.ok(bad13, "a file shorter than its size is refused")
+
+fs.remove_all(work)
+print(str(t.passed) + " passed, " + str(t.failed) + " failed")
+if t.failed > 0:
+    raise ValueError("tests failed")

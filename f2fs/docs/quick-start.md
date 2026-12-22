@@ -27,6 +27,17 @@ from f2fs.files import f2fs_file_extract
 f2fs_file_extract("userdata.raw", "out")
 ```
 
+Pack a folder back (same layout; smallest image, or a fixed size) and check it:
+
+```python
+from f2fs.files import f2fs_file_pack
+from f2fs.check import f2fs_check
+plan = f2fs_file_pack("out", "new.img", total_bytes=0, label="userdata")
+print(f2fs_check("new.img"))   # [] = consistent
+```
+
+See [writer.md](writer.md) and [manifest.md](manifest.md). Mounting on Linux is not verified.
+
 Manifest line (tab separated): kind, mode, uid, gid, mtime, size, ino, nlink, rdevmajor, rdevminor, name, link target, selinux label, capabilities (hex). Symlinks, devices, fifos and sockets are only in the manifest. Compressed and encrypted items appear with kind `compressed` / `encrypted` and no file.
 
 Errors: every problem in the image raises `ValueError` with an `f2fs:` message. Extraction refuses names that are empty, absolute, contain `..`, `:`, a tab or a newline.
