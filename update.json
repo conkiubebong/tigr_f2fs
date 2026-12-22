@@ -1,29 +1,37 @@
 {
-    "name":  "tigr_f2fs",
-    "description":  "F2FS filesystem image reader and extractor, in pure Tigr.",
-    "summary":  "Read an F2FS image (Android userdata) block by block: superblock, checkpoint, NAT, inodes, inline data and dentries, xattrs; list the tree and extract files with a manifest (mode, uid, gid, symlinks, SELinux labels).",
-    "domain":  "android-device",
-    "use_when":  "Inspect or unpack an F2FS userdata/data partition image without WSL or f2fs-tools; pair with tigr_sparse_img for sparse images. Read only.",
-    "keywords":  [
-                     "f2fs",
-                     "filesystem",
-                     "userdata",
-                     "android",
-                     "image",
-                     "extract",
-                     "rom",
-                     "inode",
-                     "xattr",
-                     "selinux"
-                 ],
-    "latest":  "",
-    "versions":  {
-
-                 },
-    "imports":  [
-                    "f2fs"
-                ],
-    "verified_targets":  [
-
-                         ]
+  "name": "tigr_f2fs",
+  "description": "F2FS filesystem image reader and extractor, in pure Tigr.",
+  "summary": "Read an F2FS image (Android userdata) block by block: superblock, checkpoint, NAT, inodes, inline data and dentries, xattrs; list the tree and extract files with a manifest (mode, uid, gid, symlinks, SELinux labels).",
+  "domain": "android-device",
+  "use_when": "Inspect or unpack an F2FS userdata/data partition image without WSL or f2fs-tools; pair with tigr_sparse_img for sparse images. Read only.",
+  "keywords": [
+    "f2fs",
+    "filesystem",
+    "userdata",
+    "android",
+    "image",
+    "extract",
+    "rom",
+    "inode",
+    "xattr",
+    "selinux"
+  ],
+  "latest": "v0.1.0",
+  "versions": {
+    "v0.1.0": {
+      "url": "https://github.com/conkiubebong/tigr_f2fs/releases/download/v0.1.0/tigr_f2fs-v0.1.0.zip",
+      "sha256": "0e35e93a4afe573d37c58e76b69a33ea65d3d49874b164b49dcdb29f708d57db",
+      "date": "2026-12-22",
+      "dependencies": {
+        "tigr_fs": "v0.2.2",
+        "tigr_win32": "v0.2.2"
+      }
+    }
+  },
+  "imports": [
+    "f2fs"
+  ],
+  "verified_targets": [
+    "windows-x64"
+  ]
 }
