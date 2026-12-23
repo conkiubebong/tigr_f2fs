@@ -20,7 +20,7 @@
     "pack",
     "fsck"
   ],
-  "latest": "v0.2.0",
+  "latest": "v0.2.1",
   "versions": {
     "v0.1.0": {
       "url": "https://github.com/conkiubebong/tigr_f2fs/releases/download/v0.1.0/tigr_f2fs-v0.1.0.zip",
@@ -35,6 +35,15 @@
       "url": "https://github.com/conkiubebong/tigr_f2fs/releases/download/v0.2.0/tigr_f2fs-v0.2.0.zip",
       "sha256": "94120add7d6ad5d5b424b5751afe06131834f3546270013b0f38445071b5b493",
       "date": "2026-12-23",
+      "dependencies": {
+        "tigr_fs": "v0.2.2",
+        "tigr_win32": "v0.2.2"
+      }
+    },
+    "v0.2.1": {
+      "url": "https://github.com/conkiubebong/tigr_f2fs/releases/download/v0.2.1/tigr_f2fs-v0.2.1.zip",
+      "sha256": "de796c92acf329620545b775b2152d94271f7c8d1986e4ef665ee2f162da9ddf",
+      "date": "2026-12-24",
       "dependencies": {
         "tigr_fs": "v0.2.2",
         "tigr_win32": "v0.2.2"
