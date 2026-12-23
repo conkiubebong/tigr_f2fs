@@ -18,12 +18,12 @@ try {
         $Modules = Join-Path $out 'modules'
     }
     if ($failed -eq 0) {
-        foreach ($t in 'test_f2fs','test_writer') {
+        foreach ($t in 'test_dentry_hash','test_f2fs','test_writer') {
             $exe = Join-Path $out ($t + '.exe')
             & $Daomai build (Join-Path $PSScriptRoot ($t + '.tg')) --path $root --path (Join-Path $Modules 'tigr_fs') --path (Join-Path $Modules 'tigr_win32') --target=windows -o $exe
             if ($LASTEXITCODE -ne 0) { Write-Host "FAILED $t (build)"; $failed++ }
             else {
-                & $exe
+                if ($t -eq 'test_dentry_hash') { & $exe (Join-Path $PSScriptRoot 'dentry_hash_vectors.tsv') } else { & $exe }
                 if ($LASTEXITCODE -ne 0) { Write-Host "FAILED $t (exit $LASTEXITCODE)"; $failed++ }
             }
         }

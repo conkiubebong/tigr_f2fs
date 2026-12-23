@@ -1,0 +1,41 @@
+"""Checks f2fs.writer.f2fs_dentry_hash against tests/dentry_hash_vectors.tsv.
+Columns: length, name bytes in hex, expected hash in hex. The file path may be passed as an argument."""
+
+import sys
+import tigrfs_windows as fs
+from f2fs.writer import f2fs_dentry_hash
+
+
+def unhex(s: str) -> int:
+    v: int = 0
+    for ch in s:
+        v = v * 16 + "0123456789abcdef".find(ch)
+    return v
+
+
+path: str = "tests/dentry_hash_vectors.tsv"
+if len(sys.argv) > 1:
+    path = sys.argv[1]
+lines: list[str] = fs.read_text(path).split("\n")
+
+rows: int = 0
+failed: int = 0
+for line in lines[1:]:
+    cols: list[str] = line.strip("\r").split("\t")
+    if len(cols) != 3:
+        continue
+    name: list[int] = []
+    i: int = 0
+    while i < len(cols[1]):
+        name.append(unhex(cols[1][i:i + 2]))
+        i += 2
+    before: list[int] = list(name)
+    got: int = f2fs_dentry_hash(name)
+    rows += 1
+    if len(name) != int(cols[0]) or got != unhex(cols[2]) or name != before:
+        failed += 1
+        print("FAIL length " + cols[0] + " name " + cols[1])
+
+print("dentry hash vectors: " + str(rows) + " rows, " + str(failed) + " failed")
+if failed > 0 or rows < 87:
+    sys.exit(1)

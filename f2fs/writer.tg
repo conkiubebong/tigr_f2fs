@@ -517,70 +517,40 @@ def _valid_path(path: str) -> bool:
 
 # ---------------------------------------------------------------- directory hash
 
-def _tea(buf: list[int], inp: list[int]) -> None:
-    sm: int = 0
-    b0: int = buf[0]
-    b1: int = buf[1]
-    n: int = 16
-    while n > 0:
-        sm = (sm + 0x9E3779B9) & M32
-        b0 = (b0 + ((((b1 << 4) + inp[0]) ^ (b1 + sm) ^ ((b1 >> 5) + inp[1])) & M32)) & M32
-        b1 = (b1 + ((((b0 << 4) + inp[2]) ^ (b0 + sm) ^ ((b0 >> 5) + inp[3])) & M32)) & M32
-        n -= 1
-    buf[0] = (buf[0] + b0) & M32
-    buf[1] = (buf[1] + b1) & M32
-
-
-def _str2hashbuf(msg: list[int], off: int, length: int, buf: list[int]) -> None:
-    pad: int = (length | (length << 8)) & M32
-    pad = (pad | (pad << 16)) & M32
-    val: int = pad
-    num: int = 4
-    n: int = length
-    if n > 16:
-        n = 16
-    bi: int = 0
-    i: int = 0
-    while i < n:
-        if (i % 4) == 0:
-            val = pad
-        val = (msg[off + i] + (val << 8)) & M32
-        if (i % 4) == 3:
-            buf[bi] = val
-            bi += 1
-            val = pad
-            num -= 1
-        i += 1
-    num -= 1
-    if num >= 0:
-        buf[bi] = val
-        bi += 1
-    num -= 1
-    while num >= 0:
-        buf[bi] = pad
-        bi += 1
-        num -= 1
-
-
 def f2fs_dentry_hash(name: list[int]) -> int:
-    """The hash F2FS stores in a directory entry: TEA based, all 32 bits. (The
-    kernel masks it with `~F2FS_HASH_COL_BIT`, a 64 bit constant `1 << 63`, which
-    leaves a 32 bit hash unchanged.)"""
+    """The 32 bit hash stored in an F2FS directory entry for `name` (bytes)."""
     n: int = len(name)
-    if n == 0:
+    if n == 0 or (n <= 2 and name[0] == 46 and name[n - 1] == 46):
         return 0
-    if n <= 2 and name[0] == 46 and (n == 1 or name[1] == 46):
-        return 0
-    buf: list[int] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476]
-    inp: list[int] = [0, 0, 0, 0]
-    p: int = 0
-    ln: int = n
-    while ln > 0:
-        _str2hashbuf(name, p, ln, inp)
-        _tea(buf, inp)
-        p += 16
-        ln -= 16
-    return buf[0]
+    mask: int = 4294967295
+    h0: int = 1732584193  # 0x67452301
+    h1: int = 4023233417  # 0xEFCDAB89
+    start: int = 0
+    while start < n:
+        # filler word: the count of bytes left in the whole name, repeated
+        left: int = n - start
+        fill: int = (left | (left << 8)) & mask
+        fill = (fill | (fill << 16)) & mask
+        # key: each word starts as the filler and name bytes shift in from the right
+        key: list[int] = [fill, fill, fill, fill]
+        i: int = 0
+        while i < 16 and i < left:
+            key[i // 4] = ((key[i // 4] << 8) | name[start + i]) & mask
+            i += 1
+        # TEA, 16 cycles, with feed forward into the chaining value
+        v0: int = h0
+        v1: int = h1
+        total: int = 0
+        cycle: int = 0
+        while cycle < 16:
+            total = (total + 2654435769) & mask  # delta 0x9E3779B9
+            v0 = (v0 + (((v1 << 4) + key[0]) ^ (v1 + total) ^ ((v1 >> 5) + key[1]))) & mask
+            v1 = (v1 + (((v0 << 4) + key[2]) ^ (v0 + total) ^ ((v0 >> 5) + key[3]))) & mask
+            cycle += 1
+        h0 = (h0 + v0) & mask
+        h1 = (h1 + v1) & mask
+        start += 16
+    return h0
 
 
 # ---------------------------------------------------------------- manifest
