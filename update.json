@@ -24,7 +24,7 @@
   "versions": {
     "v0.3.0": {
       "url": "https://github.com/conkiubebong/tigr_f2fs/releases/download/v0.3.0/tigr_f2fs-v0.3.0.zip",
-      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sha256": "4537d5d552a69b676c0fdb0a23d2ead37a4fd1e6639710c18f187e86be2bf3ef",
       "date": "2026-12-25",
       "dependencies": {
         "tigr_fs": "v0.2.2",
