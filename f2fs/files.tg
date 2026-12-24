@@ -12,6 +12,9 @@ Names that would leave the folder or break the manifest are refused.
 `f2fs_file_pack` reads the same folder (manifest `f2fs.txt` and `rootfs`) and
 writes an image; see `f2fs.writer`.
 Windows build: uses `tigrfs_windows`.
+
+Every function that takes a folder also takes `tree` and `manifest` to keep the
+files and `f2fs.txt` somewhere else ("" = in the folder).
 """
 
 import tigrfs_windows as fs
@@ -34,6 +37,19 @@ def _disk(root: str, name: str) -> str:
     return fs.path_join(root, name.replace("/", "\\"))
 
 
+def _or(path: str, folder: str, name: str) -> str:
+    if path != "":
+        return path
+    return fs.path_join(folder, name)
+
+
+def _parent(p: str) -> str:
+    i: int = p.rfind("/")
+    if i < 0:
+        return ""
+    return p[0:i]
+
+
 def f2fs_manifest_line(e: F2fsEntry) -> str:
     """The manifest line of one entry."""
     nm: str = e.path
@@ -47,14 +63,14 @@ def f2fs_manifest_line(e: F2fsEntry) -> str:
     return kind + "\t" + str(e.mode) + "\t" + str(e.uid) + "\t" + str(e.gid) + "\t" + str(e.mtime) + "\t" + str(e.size) + "\t" + str(e.ino) + "\t" + str(e.nlink) + "\t" + str(e.rdevmajor) + "\t" + str(e.rdevminor) + "\t" + nm + "\t" + e.target + "\t" + e.selinux + "\t" + e.caps + "\n"
 
 
-def f2fs_extract_image(img: F2fsImage, outdir: str) -> int:
+def f2fs_extract_image(img: F2fsImage, outdir: str, tree: str = "", manifest: str = "") -> int:
     """Extract an opened image into `outdir`. Returns the number of entries
     (the root included). Raises ValueError for corrupt data, an unsafe name or
     a compressed file."""
-    root: str = fs.path_join(outdir, "rootfs")
+    root: str = _or(tree, outdir, "rootfs")
     fs.create_dir_all(root)
     items: list[F2fsEntry] = f2fs_walk(img)
-    manifest: str = "magic=f2fs\nvolume=" + img.volume_name + "\nuuid=" + img.uuid + "\n"
+    text: str = "magic=f2fs\nvolume=" + img.volume_name + "\nuuid=" + img.uuid + "\n"
     for e in items:
         if e.path != "":
             _safe(e.path)
@@ -74,16 +90,16 @@ def f2fs_extract_image(img: F2fsImage, outdir: str) -> int:
                         break
                     fs.write_range(path, pos, piece)
                     pos += len(piece)
-        manifest += f2fs_manifest_line(e)
-    fs.write_text(fs.path_join(outdir, "f2fs.txt"), manifest)
+        text += f2fs_manifest_line(e)
+    fs.write_text(_or(manifest, outdir, "f2fs.txt"), text)
     return len(items)
 
 
-def f2fs_file_extract(src: str, outdir: str, offset: int = 0) -> int:
+def f2fs_file_extract(src: str, outdir: str, offset: int = 0, tree: str = "", manifest: str = "") -> int:
     """Extract the F2FS image file `src` (a raw image; unpack a sparse image
     first with tigr_sparse_img) into folder `outdir`. Returns the entry count."""
     img: F2fsImage = f2fs_open(src, offset)
-    return f2fs_extract_image(img, outdir)
+    return f2fs_extract_image(img, outdir, tree, manifest)
 
 
 class FileSink(ImageSink):
@@ -127,29 +143,46 @@ def _scan(root: str, prefix: str, found: list[str], kinds: list[str]) -> None:
             kinds.append("file")
 
 
-def f2fs_file_plan(srcdir: str, total_bytes: int = 0, extra_bytes: int = 0, label: str = "", overprovision: int = 5, segs_per_sec: int = 1) -> F2fsPlan:
+def f2fs_file_plan(srcdir: str, total_bytes: int = 0, extra_bytes: int = 0, label: str = "", overprovision: int = 5, segs_per_sec: int = 1, tree: str = "", manifest: str = "") -> F2fsPlan:
     """Plan an image from a folder made by `f2fs_extract_image` (`rootfs` and
     `f2fs.txt`). File sizes come from the files on disk; files of `rootfs`
     that the manifest does not list are added (0644, directories 0755, owner 0).
     `total_bytes` fixes the image size (0 = smallest that fits plus
-    `extra_bytes` free space). Raises ValueError when `f2fs.txt` is missing, a
-    listed file is gone or the files do not fit."""
-    mp: str = fs.path_join(srcdir, "f2fs.txt")
+    `extra_bytes` free space). Listed files and folders that were deleted are left
+    out. Raises ValueError when `f2fs.txt` or the files folder is missing or the
+    files do not fit."""
+    mp: str = _or(manifest, srcdir, "f2fs.txt")
     if not fs.is_file(mp):
         raise ValueError("f2fs: f2fs.txt not found in " + srcdir)
     man: F2fsManifest = f2fs_parse_manifest(fs.read_text(mp))
-    root: str = fs.path_join(srcdir, "rootfs")
+    root: str = _or(tree, srcdir, "rootfs")
+    if not fs.is_dir(root):
+        raise ValueError("f2fs: files folder not found: " + root)
     seen: dict[str, bool] = {}
     mtime: int = 0
+    gone: dict[str, bool] = {}
+    kept: list[F2fsSpec] = []
     for e in man.entries:
-        seen[e.path] = True
         if e.path == ".":
             mtime = e.mtime
-        if e.kind == "file" and e.link_of == "":
-            dp: str = _disk(root, e.path)
-            if not fs.is_file(dp):
-                raise ValueError("f2fs: file listed in f2fs.txt is missing: " + e.path)
-            e.size = fs.file_size(dp)
+        else:
+            if _parent(e.path) in gone:
+                gone[e.path] = True
+                continue
+            if e.link_of != "" and e.link_of in gone:
+                raise ValueError("f2fs: " + e.link_of + " was deleted but its hard link " + e.path + " remains")
+            if e.kind == "dir" and not fs.is_dir(_disk(root, e.path)):
+                gone[e.path] = True
+                continue
+            if e.kind == "file" and e.link_of == "":
+                dp: str = _disk(root, e.path)
+                if not fs.is_file(dp):
+                    gone[e.path] = True
+                    continue
+                e.size = fs.file_size(dp)
+        seen[e.path] = True
+        kept.append(e)
+    man.entries = kept
     if fs.is_dir(root):
         found: list[str] = []
         kinds: list[str] = []
@@ -182,11 +215,11 @@ def f2fs_file_plan(srcdir: str, total_bytes: int = 0, extra_bytes: int = 0, labe
     return f2fs_plan(man.entries, p, DirData(root))
 
 
-def f2fs_file_pack(srcdir: str, dst: str, total_bytes: int = 0, extra_bytes: int = 0, label: str = "", overprovision: int = 5, segs_per_sec: int = 1) -> F2fsPlan:
+def f2fs_file_pack(srcdir: str, dst: str, total_bytes: int = 0, extra_bytes: int = 0, label: str = "", overprovision: int = 5, segs_per_sec: int = 1, tree: str = "", manifest: str = "") -> F2fsPlan:
     """Build the F2FS image `dst` from a folder made by `f2fs_extract_image`.
     Only blocks that hold something are written (the rest is a hole of
     zeros); the file ends at the full image size. Returns the plan
     (`plan.total_bytes`, `plan.inodes`, `plan.valid_blocks`, ...)."""
-    plan: F2fsPlan = f2fs_file_plan(srcdir, total_bytes, extra_bytes, label, overprovision, segs_per_sec)
-    f2fs_write_image(plan, DirData(fs.path_join(srcdir, "rootfs")), FileSink(dst))
+    plan: F2fsPlan = f2fs_file_plan(srcdir, total_bytes, extra_bytes, label, overprovision, segs_per_sec, tree, manifest)
+    f2fs_write_image(plan, DirData(_or(tree, srcdir, "rootfs")), FileSink(dst))
     return plan
