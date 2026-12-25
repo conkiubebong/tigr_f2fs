@@ -8,7 +8,10 @@ link target, selinux label, capabilities (hex of security.capability).
 The root directory is the line named ".". Symlinks, devices, fifos and sockets
 live only in the manifest (they cannot be created as files on Windows).
 File contents are streamed in pieces, so large files do not fill memory.
-Names that would leave the folder or break the manifest are refused.
+Names that would leave the folder or break the manifest are refused. Names
+that differ only by letter case, or that Windows cannot hold, get another name
+on disk (`Name~2`) and a `d`, path, disk path line in the manifest; the image
+built from the folder has the original names again.
 `f2fs_file_pack` reads the same folder (manifest `f2fs.txt` and `rootfs`) and
 writes an image; see `f2fs.writer`.
 Windows build: uses `tigrfs_windows`.
@@ -50,6 +53,60 @@ def _parent(p: str) -> str:
     return p[0:i]
 
 
+def _reserved(part: str) -> bool:
+    low: str = part.lower()
+    dot: int = low.find(".")
+    if dot >= 0:
+        low = low[0:dot]
+    if low == "con" or low == "prn" or low == "aux" or low == "nul":
+        return True
+    if len(low) == 4 and (low[0:3] == "com" or low[0:3] == "lpt") and low[3] >= "1" and low[3] <= "9":
+        return True
+    return False
+
+
+def _disk_name(name: str) -> str:
+    """A Windows file name for `name`, the same when it already is one."""
+    out: str = ""
+    for ch in name:
+        if ord(ch) < 32 or "<>\"|?*\\".find(ch) >= 0:
+            out += "_"
+        else:
+            out += ch
+    if out.endswith(" ") or out.endswith("."):
+        out += "_"
+    if _reserved(out):
+        out = "_" + out
+    return out
+
+
+def _disk_paths(items: list[F2fsEntry]) -> dict[str, str]:
+    """path -> path below `rootfs` for every item, no two alike on Windows."""
+    diskof: dict[str, str] = {}
+    used: dict[str, bool] = {}
+    for e in items:
+        if e.path == "":
+            continue
+        up: str = _parent(e.path)
+        base: str = e.path[len(up) + 1:len(e.path)] if up != "" else e.path
+        want: str = _disk_name(base)
+        cand: str = want
+        k: int = 2
+        while (up + "/" + cand.lower()) in used:
+            cand = want + "~" + str(k)
+            k += 1
+        used[up + "/" + cand.lower()] = True
+        rel: str = cand
+        if up != "":
+            rel = (diskof[up] if up in diskof else up) + "/" + cand
+        diskof[e.path] = rel
+    return diskof
+
+
+def _rel(names: dict[str, str], path: str) -> str:
+    return names[path] if path in names else path
+
+
 def f2fs_manifest_line(e: F2fsEntry) -> str:
     """The manifest line of one entry."""
     nm: str = e.path
@@ -74,9 +131,10 @@ def f2fs_extract_image(img: F2fsImage, outdir: str, tree: str = "", manifest: st
     for e in items:
         if e.path != "":
             _safe(e.path)
+    diskof: dict[str, str] = _disk_paths(items)
     for e in items:
         if e.path != "" and not e.encrypted and not e.compressed:
-            path: str = _disk(root, e.path)
+            path: str = _disk(root, _rel(diskof, e.path))
             if e.kind == "dir":
                 fs.create_dir_all(path)
             elif e.kind == "file":
@@ -91,6 +149,9 @@ def f2fs_extract_image(img: F2fsImage, outdir: str, tree: str = "", manifest: st
                     fs.write_range(path, pos, piece)
                     pos += len(piece)
         text += f2fs_manifest_line(e)
+    for e2 in items:
+        if e2.path != "" and _rel(diskof, e2.path) != e2.path:
+            text += "d\t" + e2.path + "\t" + diskof[e2.path] + "\n"
     fs.write_text(_or(manifest, outdir, "f2fs.txt"), text)
     return len(items)
 
@@ -121,12 +182,14 @@ class FileSink(ImageSink):
 class DirData(DataSource):
     """File contents read from a folder (`rootfs` of an extraction)."""
     root: str
+    names: dict[str, str]       # path -> path below `root`, when they differ
 
     def __init__(self, root: str) -> None:
         self.root = root
+        self.names = {}
 
     def read(self, path: str, off: int, n: int) -> list[int]:
-        return fs.read_range(_disk(self.root, path), off, n)
+        return fs.read_range(_disk(self.root, _rel(self.names, path)), off, n)
 
 
 def _scan(root: str, prefix: str, found: list[str], kinds: list[str]) -> None:
@@ -151,6 +214,11 @@ def f2fs_file_plan(srcdir: str, total_bytes: int = 0, extra_bytes: int = 0, labe
     `extra_bytes` free space). Listed files and folders that were deleted are left
     out. Raises ValueError when `f2fs.txt` or the files folder is missing or the
     files do not fit."""
+    return _plan_into(DirData(_or(tree, srcdir, "rootfs")), srcdir, total_bytes, extra_bytes, label, overprovision, segs_per_sec, tree, manifest)
+
+
+def _plan_into(data: DirData, srcdir: str, total_bytes: int, extra_bytes: int, label: str, overprovision: int, segs_per_sec: int, tree: str, manifest: str) -> F2fsPlan:
+    """`f2fs_file_plan` that leaves the disk names it used in `data`."""
     mp: str = _or(manifest, srcdir, "f2fs.txt")
     if not fs.is_file(mp):
         raise ValueError("f2fs: f2fs.txt not found in " + srcdir)
@@ -159,6 +227,10 @@ def f2fs_file_plan(srcdir: str, total_bytes: int = 0, extra_bytes: int = 0, labe
     if not fs.is_dir(root):
         raise ValueError("f2fs: files folder not found: " + root)
     seen: dict[str, bool] = {}
+    names: dict[str, str] = man.disk
+    origin: dict[str, str] = {}
+    for n in names:
+        origin[names[n].lower()] = n
     mtime: int = 0
     gone: dict[str, bool] = {}
     kept: list[F2fsSpec] = []
@@ -171,27 +243,42 @@ def f2fs_file_plan(srcdir: str, total_bytes: int = 0, extra_bytes: int = 0, labe
                 continue
             if e.link_of != "" and e.link_of in gone:
                 raise ValueError("f2fs: " + e.link_of + " was deleted but its hard link " + e.path + " remains")
-            if e.kind == "dir" and not fs.is_dir(_disk(root, e.path)):
+            if e.kind == "dir" and not fs.is_dir(_disk(root, _rel(names, e.path))):
                 gone[e.path] = True
                 continue
             if e.kind == "file" and e.link_of == "":
-                dp: str = _disk(root, e.path)
+                dp: str = _disk(root, _rel(names, e.path))
                 if not fs.is_file(dp):
                     gone[e.path] = True
                     continue
                 e.size = fs.file_size(dp)
-        seen[e.path] = True
+        seen[_rel(names, e.path).lower()] = True
         kept.append(e)
     man.entries = kept
     if fs.is_dir(root):
         found: list[str] = []
         kinds: list[str] = []
         _scan(root, "", found, kinds)
+        # what was added below a renamed folder belongs to the folder's real name
+        as_path: dict[str, str] = {}
         k: int = 0
         while k < len(found):
-            if found[k] not in seen:
+            rel: str = found[k]
+            up: str = _parent(rel)
+            base: str = rel[len(up) + 1:len(rel)] if up != "" else rel
+            real: str = rel
+            if rel.lower() in origin:
+                real = origin[rel.lower()]
+            elif up.lower() in origin:
+                real = origin[up.lower()] + "/" + base
+            elif up in as_path:
+                real = as_path[up] + "/" + base
+            as_path[rel] = real
+            if rel.lower() not in seen:
+                if real != rel:
+                    names[real] = rel
                 ne: F2fsSpec = F2fsSpec()
-                ne.path = found[k]
+                ne.path = real
                 ne.kind = kinds[k]
                 ne.mode = 420
                 if kinds[k] == "dir":
@@ -212,7 +299,8 @@ def f2fs_file_plan(srcdir: str, total_bytes: int = 0, extra_bytes: int = 0, labe
     p.extra_bytes = extra_bytes
     p.overprovision = overprovision
     p.segs_per_sec = segs_per_sec
-    return f2fs_plan(man.entries, p, DirData(root))
+    data.names = names
+    return f2fs_plan(man.entries, p, data)
 
 
 def f2fs_file_pack(srcdir: str, dst: str, total_bytes: int = 0, extra_bytes: int = 0, label: str = "", overprovision: int = 5, segs_per_sec: int = 1, tree: str = "", manifest: str = "") -> F2fsPlan:
@@ -220,6 +308,7 @@ def f2fs_file_pack(srcdir: str, dst: str, total_bytes: int = 0, extra_bytes: int
     Only blocks that hold something are written (the rest is a hole of
     zeros); the file ends at the full image size. Returns the plan
     (`plan.total_bytes`, `plan.inodes`, `plan.valid_blocks`, ...)."""
-    plan: F2fsPlan = f2fs_file_plan(srcdir, total_bytes, extra_bytes, label, overprovision, segs_per_sec, tree, manifest)
-    f2fs_write_image(plan, DirData(_or(tree, srcdir, "rootfs")), FileSink(dst))
+    data: DirData = DirData(_or(tree, srcdir, "rootfs"))
+    plan: F2fsPlan = _plan_into(data, srcdir, total_bytes, extra_bytes, label, overprovision, segs_per_sec, tree, manifest)
+    f2fs_write_image(plan, data, FileSink(dst))
     return plan

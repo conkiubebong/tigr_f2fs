@@ -12,12 +12,13 @@
 | Extract to a folder with a manifest | `f2fs.files`: `f2fs_file_extract`, `f2fs_extract_image`, `f2fs_manifest_line` | windows-x64 |
 | Pack a folder into an image (mkfs + sload) | `f2fs.files`: `f2fs_file_pack`, `f2fs_file_plan`, `FileSink`, `DirData` | windows-x64 |
 | Build an image from entries | `f2fs.writer`: `f2fs_plan`, `f2fs_write_image`, `f2fs_build`, `F2fsSpec`, `F2fsParams`, `F2fsPlan`, `F2fsGeo`, `DataSource`, `MemData`, `ImageSink`, `MemSink`, `f2fs_parse_manifest`, `f2fs_dentry_hash` | windows-x64 |
+| Original feature flags | `f2fs.features`: `f2fs_match_features`, `f2fs_features` (adds encrypt, casefold with its encoding, verity to a written image; quota flags are not faked) | windows-x64 |
 | Check an image (fsck-like) | `f2fs.check`: `f2fs_check` | windows-x64 |
 
 Public import: `f2fs`; install with `daomai install tigr_f2fs`.
 Direct dependencies: `tigr_fs` and `tigr_win32` (all of `f2fs`, `f2fs.files`, `f2fs.check` use `tigrfs_windows`; `f2fs.writer` has no file access of its own).
 
-## Scope (v0.2.0)
+## Scope
 
 Reads: superblock (two copies, checksum when the feature is on), checkpoint (two packs, the newest valid by version and CRC), NAT with the NAT bitmap and the NAT journal (compact and normal summary), node blocks, direct / indirect / double indirect block maps, inline data, inline dentries, dentry blocks, inline and node xattrs (24 byte xattr header), extra attributes, flexible inline xattr size, symlinks, device nodes.
 

@@ -13,6 +13,7 @@ from f2fs import f2fs_lookup, f2fs_xattrs, f2fs_crc32, f2fs_block_addr, le32, _n
 from f2fs.writer import F2fsSpec, F2fsParams, F2fsPlan, F2fsGeo, DataSource, MemData, MemSink, f2fs_plan, f2fs_write_image, f2fs_build, f2fs_dentry_hash, f2fs_parse_manifest
 from f2fs.files import FileSink, DirData, f2fs_file_extract, f2fs_file_pack, f2fs_file_plan
 from f2fs.check import f2fs_check
+from f2fs.features import f2fs_match_features, f2fs_features
 
 
 class Test:
@@ -507,6 +508,47 @@ t.ok(files_equal(img5, img5b), "packing the extracted folder gives the same imag
 dup5: F2fsImage = f2fs_open(img5)
 tool_ino: int = f2fs_lookup(dup5, "/bin/tool")
 t.ok(tool_ino == f2fs_lookup(dup5, "/bin/tool2") and f2fs_inode(dup5, tool_ino).links == 2, "hard links share an inode")
+
+# ------------------------------------------------------------------ 5b. names that differ only by letter case
+specs5c: list[F2fsSpec] = []
+pd5c: PatData = PatData()
+specs5c.append(sp(".", "dir", 493))
+specs5c.append(sp("Ring.ogg", "file", 420, 9000))
+specs5c.append(sp("ring.ogg", "file", 420, 5000))
+specs5c.append(sp("Sounds", "dir", 493))
+specs5c.append(sp("sounds", "dir", 493))
+specs5c.append(sp("sounds/a.txt", "file", 420, 100))
+pd5c.add("Ring.ogg", 9000, 3)
+pd5c.add("ring.ogg", 5000, 4)
+pd5c.add("sounds/a.txt", 100, 5)
+img5c: str = write_image(f2fs_plan(specs5c, F2fsParams(), pd5c), pd5c, "case.img")
+out5c: str = fs.path_join(work, "out5c")
+f2fs_file_extract(img5c, out5c)
+m5c: str = fs.read_text(fs.path_join(out5c, "f2fs.txt"))
+t.ok(m5c.find("d\tring.ogg\tring.ogg~2\n") >= 0 and m5c.find("d\tsounds\tsounds~2\n") >= 0 and m5c.find("d\tsounds/a.txt\tsounds~2/a.txt\n") >= 0, "case twins are listed with their disk names")
+fs.write_text(fs.path_join(out5c, "rootfs\\sounds~2\\added.txt"), "new")
+img5d: str = fs.path_join(work, "case2.img")
+f2fs_file_pack(out5c, img5d)
+t.ok(len(f2fs_check(img5d)) == 0, "case twins: f2fs_check is clean")
+i5d: F2fsImage = f2fs_open(img5d)
+for name5 in ["Ring.ogg", "ring.ogg", "sounds/a.txt"]:
+    ino5: F2fsInode = f2fs_inode(i5d, f2fs_lookup(i5d, "/" + name5))
+    t.ok(f2fs_read_data(i5d, ino5, 0, 20000) == pd5c.read(name5, 0, ino5.size), "case twins: content of " + name5 + " is back")
+t.ok(f2fs_inode(i5d, f2fs_lookup(i5d, "/sounds/added.txt")).size == 3, "a file added below a renamed folder lands in the real folder")
+walked5: list[str] = []
+for e5 in f2fs_walk(i5d):
+    walked5.append(e5.path)
+t.ok("ring.ogg~2" not in walked5 and "sounds~2" not in walked5, "no disk name reaches the image")
+
+# ------------------------------------------------------------------ 5c. the flags of an Android userdata image
+img5f: str = fs.path_join(work, "flags.img")
+fs.copy_file(img5, img5f)
+got5: int = f2fs_match_features(img5f, 0x10B9 | 0x400)
+t.ok((got5 & 0x1401) == 0x1401 and f2fs_features(img5f) == got5, "encrypt, verity and casefold added")
+t.ok((got5 & 0x90) == 0, "quota flags are not faked")
+t.ok(fs.read_range(img5f, 1024 + 2758, 2) == [1, 0] and fs.read_range(img5f, 4096 + 1024 + 2758, 2) == [1, 0], "casefold comes with its encoding in both copies")
+t.ok(len(f2fs_check(img5f)) == 0, "userdata flags: f2fs_check is clean")
+t.ok(f2fs_match_features(img5f, 0x10B9 | 0x400) == got5, "second run changes nothing")
 
 # ------------------------------------------------------------------ 6. more than 55 segments in use (second SIT block)
 specs6: list[F2fsSpec] = []

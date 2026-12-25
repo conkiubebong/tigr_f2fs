@@ -1,0 +1,50 @@
+"""Give a freshly written image the feature flags of the image it replaces.
+
+Android's userdata carries encrypt, casefold and verity. They only allow something that no file
+of a freshly written image uses yet, so they can be turned on afterwards (casefold with its
+encoding, UTF-8). Project quota and quota inodes need structures and are not faked."""
+
+import tigrfs_windows as fs
+from f2fs import f2fs_crc32, le32
+
+_ENCRYPT: int = 0x1
+_VERITY: int = 0x400
+_SB_CHKSUM: int = 0x800
+_CASEFOLD: int = 0x1000
+_MAGIC: int = 0xF2F52010
+_FEATURE_AT: int = 2180
+_ENCODING_AT: int = 2758
+
+
+def _put32(b: list[int], at: int, value: int) -> None:
+    for k in range(4):
+        b[at + k] = (value >> (8 * k)) & 255
+
+
+def f2fs_features(path: str) -> int:
+    """The feature flags of the image at `path`."""
+    sb: list[int] = fs.read_range(path, 1024, 3072)
+    if len(sb) < 3072 or le32(sb, 0) != _MAGIC:
+        raise ValueError("f2fs: no superblock in " + path)
+    return le32(sb, _FEATURE_AT)
+
+
+def f2fs_match_features(path: str, feature: int) -> int:
+    """Add the flags of `feature` that are safe to add to the image at `path`, in both superblock
+    copies. Returns the image's flags afterwards."""
+    add: int = feature & (_ENCRYPT | _VERITY | _CASEFOLD) & ~f2fs_features(path)
+    if add == 0:
+        return f2fs_features(path)
+    for at in [0, 4096]:
+        b: list[int] = fs.read_range(path, at, 4096)
+        if len(b) < 4096 or le32(b, 1024) != _MAGIC:
+            continue
+        now: int = le32(b, 1024 + _FEATURE_AT) | add
+        _put32(b, 1024 + _FEATURE_AT, now)
+        if (add & _CASEFOLD) != 0:
+            b[1024 + _ENCODING_AT] = 1
+            b[1024 + _ENCODING_AT + 1] = 0
+        if (now & _SB_CHKSUM) != 0:
+            _put32(b, 1024 + 3068, f2fs_crc32(b, 1024, 3068, _MAGIC))
+        fs.write_range(path, at, b)
+    return f2fs_features(path)

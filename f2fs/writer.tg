@@ -194,12 +194,15 @@ class F2fsParams:
 
 
 class F2fsManifest:
-    """A parsed `f2fs.txt`: the entries, volume label and uuid."""
+    """A parsed `f2fs.txt`: the entries, volume label and uuid. `disk` maps a
+    path to its path below `rootfs` when Windows needs another name."""
+    disk: dict[str, str]
     entries: list[F2fsSpec]
     label: str
     uuid: list[int]
 
     def __init__(self) -> None:
+        self.disk = {}
         self.entries = []
         self.label = ""
         self.uuid = []
@@ -582,6 +585,10 @@ def f2fs_parse_manifest(text: str) -> F2fsManifest:
                 raise ValueError("f2fs: bad uuid in the manifest")
             continue
         f: list[str] = ln.split("\t")
+        if f[0] == "d" and len(f) == 3:
+            # a path stored under another name on disk (see f2fs.files)
+            m.disk[f[1]] = f[2]
+            continue
         if len(f) < 11:
             raise ValueError("f2fs: bad manifest line: " + ln)
         e: F2fsSpec = F2fsSpec()
